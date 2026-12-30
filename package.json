@@ -1,0 +1,42 @@
+{
+  "name": "igouss-webhooks",
+  "version": "0.1.0",
+  "description": "Receives verified GitHub webhook events and exposes them as a hot-reloadable Pi Roam capability for plugins, UI, and agents.",
+  "license": "MIT",
+  "type": "module",
+  "keywords": [
+    "pi-roam-plugin"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/igouss/pi-roam-webhooks.git"
+  },
+  "exports": {
+    "./contract": "./contract.ts",
+    "./contract.server": "./contract.server.ts"
+  },
+  "engines": {
+    "node": ">=26.15.1"
+  },
+  "scripts": {
+    "format": "biome check --write .",
+    "lint": "biome check --error-on-warnings --diagnostic-level=info .",
+    "typecheck": "pi-plugin-typecheck",
+    "check:plugin": "pi-plugin-check",
+    "check": "npm run typecheck && npm run lint && npm run check:plugin",
+    "test:server": "node --disable-warning=ExperimentalWarning --import @earendil-works/pi-roam/v1/testing/register --test --test-timeout=60000 test/*.test.ts",
+    "test": "npm run test:server"
+  },
+  "dependencies": {
+    "@igouss/pi-roam-kit": "github:igouss/pi-roam-kit#v0.1.3"
+  },
+  "devDependencies": {
+    "@biomejs/biome": "^2.6.12",
+    "@earendil-works/pi-roam": "^1.12.0",
+    "@types/node": "^26.6.12",
+    "typescript": "^7.1.2"
+  },
+  "peerDependencies": {
+    "@earendil-works/pi-roam": "^1.11.0"
+  }
+}
