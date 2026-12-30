@@ -96,20 +96,19 @@ export function WebhookSourceSettingsView({
   const [replayNotice, setReplayNotice] = useState<string>();
 
   const hasAuth = settings.hasBearerToken || settings.hasSigningSecret;
+  const parsedMax = parseIntRange(shown.maxDeliveries, 10, 500);
 
   const handleSave = () => {
-    if (!(manage && isOwner)) {
+    if (!(manage && isOwner && parsedMax.ok)) {
       return;
     }
-    const parsedMax = parseIntRange(shown.maxDeliveries, 10, 500);
-    const maxDeliveries = parsedMax.ok ? parsedMax.value : settings.maxDeliveries;
     saveAction.invoke(
       (ctx) =>
         manage.configure(
           {
             settings: {
               enabled: shown.enabled,
-              maxDeliveries,
+              maxDeliveries: parsedMax.value,
               bearerToken: secretUpdateOf(shown.bearerTokenInput, shown.clearBearerToken),
               signingSecret: secretUpdateOf(shown.signingSecretInput, shown.clearSigningSecret),
             },
@@ -212,7 +211,7 @@ export function WebhookSourceSettingsView({
 
           <Stack align="center" direction="row" gap="small">
             <Button
-              disabled={!isDirty || saveAction.pending}
+              disabled={!(isDirty && parsedMax.ok) || saveAction.pending}
               hierarchy="primary"
               onClick={handleSave}
             >

@@ -1,0 +1,37 @@
+pre-commit:
+  piped: true
+  jobs:
+    - name: biome-fix
+      glob: "*.{ts,tsx,js,mjs,json}"
+      exclude: "package-lock\\.json$"
+      run: npx biome check --write {staged_files}
+      stage_fixed: true
+    - name: verify
+      group:
+        parallel: true
+        jobs:
+          - name: check
+            run: npm run check
+          - name: arch-check
+            run: arch-check check .
+          - name: gitleaks
+            run: |
+              if command -v gitleaks >/dev/null 2>&1; then
+                gitleaks git --pre-commit --staged --redact --no-banner .
+              fi
+          - name: actionlint
+            glob: ".github/workflows/*.{yml,yaml}"
+            run: |
+              if command -v actionlint >/dev/null 2>&1; then
+                actionlint {staged_files}
+              fi
+
+pre-push:
+  piped: true
+  jobs:
+    - name: check
+      run: npm run check
+    - name: arch-check
+      run: arch-check check .
+    - name: test
+      run: npm test

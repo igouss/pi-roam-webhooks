@@ -33,6 +33,7 @@ import {
   onWebhookEvent,
   parsedWebhookEvent,
   type TypedWebhookEvent,
+  verifyHmacSha256,
   WebhookSourceRuntime,
   WebhookSources,
   WebhookSubscribers,
@@ -40,7 +41,7 @@ import {
 import { CustomWebhookSource, defineWebhookEvent, ingestPathFor } from "../contract.ts";
 import { webhooksPlugin } from "../plugin.ts";
 import webhooksServer from "../server.ts";
-import { authenticateSourceRequest, isValidSourceSlug, verifyHmacSha256 } from "../verify.ts";
+import { authenticateSourceRequest, isValidSourceSlug } from "../verify.ts";
 
 const PLUGIN_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 

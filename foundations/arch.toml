@@ -1,0 +1,32 @@
+# Tier-0 architecture boundaries for igouss/pi-roam-webhooks
+tier = 0
+
+[[unit]]
+name = "pi-roam-webhooks-kit"
+path = "."
+language = "typescript"
+role = "kit"
+files = ["plugin.ts"]
+
+[[unit]]
+name = "pi-roam-webhooks-api"
+path = "."
+language = "typescript"
+role = "api"
+files = ["messages.ts", "contract.ts"]
+
+[[unit]]
+name = "pi-roam-webhooks-shell"
+path = "."
+language = "typescript"
+role = "entry"
+files = [
+  "contract.server.ts",
+  "contract.web.tsx",
+  "own.server.ts",
+  "server.ts",
+  "store.ts",
+  "verify.ts",
+  "web.tsx",
+  "worker.ts",
+]

@@ -1,4 +1,4 @@
-import { createHmac, timingSafeEqual } from "node:crypto";
+import { safeEqualText, verifyHmacSha256 } from "./contract.server.ts";
 
 /** Hard ceiling for incoming webhook payloads (1 MiB). */
 export const MAX_WEBHOOK_BODY_BYTES = 1024 * 1024;
@@ -8,16 +8,6 @@ const SLUG_PATTERN = /^[a-z][a-z0-9-]{1,47}$/;
 /** Validates a webhook source slug (`^[a-z][a-z0-9-]{1,47}$`). */
 export function isValidSourceSlug(slug: string): boolean {
   return SLUG_PATTERN.test(slug);
-}
-
-/** Constant-time UTF-8 string comparison. */
-export function safeEqualText(left: string, right: string): boolean {
-  const a = Buffer.from(left, "utf8");
-  const b = Buffer.from(right, "utf8");
-  if (a.length !== b.length) {
-    return false;
-  }
-  return timingSafeEqual(a, b);
 }
 
 /** Verifies an `Authorization: Bearer <token>` header in constant time. */
@@ -30,31 +20,6 @@ export function verifyBearerHeader(authHeader: string | null, expectedToken: str
   }
   const provided = authHeader.slice("Bearer ".length).trim();
   return provided.length > 0 && safeEqualText(provided, expectedToken);
-}
-
-/** Verifies an HMAC-SHA256 hex signature header (`<prefix><64-hex>`) over raw bytes in constant time. */
-export function verifyHmacSha256(
-  rawBody: Uint8Array,
-  signatureHeader: string | null,
-  secret: string,
-  prefix = "sha256=",
-): boolean {
-  if (signatureHeader === null || secret.length === 0) {
-    return false;
-  }
-  let providedHex = signatureHeader.trim();
-  if (prefix.length > 0) {
-    if (!providedHex.startsWith(prefix)) {
-      return false;
-    }
-    providedHex = providedHex.slice(prefix.length).trim();
-  }
-  const normalized = providedHex.toLowerCase();
-  if (!/^[0-9a-f]{64}$/.test(normalized)) {
-    return false;
-  }
-  const expectedHex = createHmac("sha256", secret).update(rawBody).digest("hex");
-  return safeEqualText(expectedHex, normalized);
 }
 
 /** Result of authenticating an incoming webhook HTTP request. */
