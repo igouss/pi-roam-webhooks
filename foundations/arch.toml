@@ -24,6 +24,7 @@ files = [
   "contract.server.ts",
   "contract.web.tsx",
   "own.server.ts",
+  "secret-bridge.ts",
   "server.ts",
   "store.ts",
   "verify.ts",

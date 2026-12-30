@@ -1,7 +1,7 @@
 {
   "$schema": "https://pi.dev/schemas/pi-roam-plugin.schema.json",
   "name": "igouss.webhooks",
-  "version": "0.2.1",
+  "version": "0.3.0",
   "title": "Webhooks",
   "description": "Multi-source typed webhook and event platform for Pi Roam: WebhookSource interface, pluggable source adapters, strongly-typed event subscriptions, Pi Secrets vault auth, and replay."
 }

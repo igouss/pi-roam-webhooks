@@ -1,6 +1,6 @@
 {
   "name": "igouss-webhooks",
-  "version": "0.2.1",
+  "version": "0.3.0",
   "description": "Multi-source typed webhook and event platform for Pi Roam: WebhookSource interface, pluggable source adapters, strongly-typed event subscriptions, Pi Secrets vault auth, and replay.",
   "license": "MIT",
   "type": "module",
@@ -30,7 +30,8 @@
     "test": "npm run test:server && npm run test:page"
   },
   "dependencies": {
-    "@igouss/pi-roam-kit": "github:igouss/pi-roam-kit#v0.1.4"
+    "@igouss/pi-roam-kit": "github:igouss/pi-roam-kit#v0.1.4",
+    "igouss-secrets": "github:igouss/pi-roam-secrets#v0.1.1"
   },
   "devDependencies": {
     "@biomejs/biome": "^2.6.12",

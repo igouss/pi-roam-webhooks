@@ -1,5 +1,6 @@
 import { arr, bool, int, method, nul, obj, str, ThingId, union } from "@earendil-works/pi-roam/v1";
 import { VaultTokenRef } from "@igouss/pi-roam-kit/contract";
+import { SecretEntryMeta } from "igouss-secrets/contract";
 import {
   SubscriberOutcome,
   WebhookDeliveryDetail,
@@ -35,6 +36,7 @@ export const WebhooksStorage = webhooksPlugin.local("storage", {
   params: {},
   members: {
     snapshot: StorageSnapshot,
+    secretStoreEntries: arr(SecretEntryMeta),
     isAdapterSlug: method(obj({ slug: str() }), bool()),
     registerCustomSlug: method(obj({ thing: ThingId, slug: str({ min: 2, max: 48 }) }), nul()),
     removeCustomSlug: method(obj({ thing: ThingId }), nul()),

@@ -1,4 +1,5 @@
 import {
+  arr,
   type Ctx,
   type FacetHost,
   invalid,
@@ -8,17 +9,13 @@ import {
   type Static,
   str,
   type TableItem,
+  untilAborted,
 } from "@earendil-works/pi-roam/v1";
-import {
-  applySecretUpdate,
-  parseEnvBool,
-  parseEnvIntRange,
-  readEnvSecret as readKitEnvSecret,
-  readVaultSecret,
-} from "@igouss/pi-roam-kit/server/config";
+import { ThingKinds } from "@earendil-works/pi-roam/v1/server";
+import { applySecretUpdate, readVaultSecret } from "@igouss/pi-roam-kit/server/config";
+import { SecretEntryMeta } from "igouss-secrets/contract";
 import {
   type TypedWebhookEvent,
-  type WebhookSecretSlot,
   type WebhookSourceAdapter,
   WebhookSourceRuntime,
   WebhookSources,
@@ -34,6 +31,14 @@ import {
 import { messages } from "./messages.ts";
 import { StorageSnapshot, type StoredSourceRecord, WebhooksStorage } from "./own.server.ts";
 import { webhooksPlugin } from "./plugin.ts";
+import {
+  envSourceDefaults,
+  hasStoreSecret,
+  readEnvSourceSecret,
+  readSecretFromStore,
+  SecretStore,
+  SecretStoreThing,
+} from "./secret-bridge.ts";
 
 type StoredSourceConfig = Static<typeof StoredSourceRecord>;
 type Snapshot = Static<typeof StorageSnapshot>;
@@ -72,36 +77,12 @@ const DeliveryPayloadDoc = webhooksPlugin.document("source-payloads", {
   initial: () => ({ payloadJson: "{}", rawPayloadJson: "{}" }),
 });
 
-function envPrefixFor(source: string): string {
-  const normalized = source.toUpperCase().replace(/[^A-Z0-9]+/g, "_");
-  return `PI_ROAM_WEBHOOKS_${normalized}`;
-}
-
-/** Reads an optional per-source declarative env secret (`PI_ROAM_WEBHOOKS_<SOURCE>_TOKEN[_FILE]` / `SECRET[_FILE]`). */
-export function readEnvSourceSecret(source: string, slot: WebhookSecretSlot): string | undefined {
-  const prefix = envPrefixFor(source);
-  if (slot === "bearerToken") {
-    return readKitEnvSecret({
-      fileVar: `${prefix}_TOKEN_FILE`,
-      inlineVar: `${prefix}_TOKEN`,
-    });
-  }
-  return readKitEnvSecret({
-    fileVar: `${prefix}_SECRET_FILE`,
-    inlineVar: `${prefix}_SECRET`,
-  });
-}
-
-function envSourceDefaults(source: string): {
-  readonly enabled: boolean;
-  readonly maxDeliveries: number;
-} {
-  const prefix = envPrefixFor(source);
-  return {
-    enabled: parseEnvBool(`${prefix}_ENABLED`, true),
-    maxDeliveries: parseEnvIntRange(`${prefix}_MAX_DELIVERIES`, 10, 500, 100),
-  };
-}
+const SecretStoreMirrorDoc = webhooksPlugin.document("secret-store-mirror", {
+  schema: obj({ entries: arr(SecretEntryMeta) }),
+  version: 1,
+  persist: false,
+  initial: () => ({ entries: [] as SecretEntryMeta[] }),
+});
 
 function configFor(snapshot: Snapshot, key: string): StoredSourceConfig {
   return snapshot.configs.find((entry) => entry.key === key)?.config ?? DEFAULT_STORED_CONFIG;
@@ -115,6 +96,7 @@ function resolveSourceSettings(
   runtimeKey: string,
   adapterTitle: string | undefined,
   stored: StoredSourceConfig,
+  storeEntries: readonly SecretEntryMeta[] = [],
 ): WebhookSourceSettings {
   const publicSource = stored.publicSlug.length > 0 ? stored.publicSlug : runtimeKey;
   const defaults = envSourceDefaults(publicSource);
@@ -126,9 +108,11 @@ function resolveSourceSettings(
     maxDeliveries: stored.configured ? stored.maxDeliveries : defaults.maxDeliveries,
     hasBearerToken:
       stored.bearerTokenRef !== null ||
+      hasStoreSecret(storeEntries, publicSource, "bearerToken") ||
       readEnvSourceSecret(publicSource, "bearerToken") !== undefined,
     hasSigningSecret:
       stored.signingSecretRef !== null ||
+      hasStoreSecret(storeEntries, publicSource, "signingSecret") ||
       readEnvSourceSecret(publicSource, "signingSecret") !== undefined,
   };
 }
@@ -241,11 +225,63 @@ export function serveWebhookStorage(host: FacetHost<PiRoamPrincipal>): void {
   host.serve(WebhooksStorage, (_params, self) => {
     const doc = self.document(StorageDoc);
     const payloadDoc = self.document(DeliveryPayloadDoc);
+    const mirrorDoc = self.document(SecretStoreMirrorDoc);
     const sourcesReg = self.registry(WebhookSources);
+    const kindsReg = self.registry(ThingKinds);
     const snapshot = self.derive([doc], ([value]) => value);
+    const secretStoreEntries = self.derive([mirrorDoc], ([value]) => value.entries);
+
+    self.onLive(async (liveCtx) => {
+      let storeHandle: { stop: () => Promise<unknown> } | undefined;
+      const syncStoreEntries = async (next: readonly SecretEntryMeta[]) => {
+        await mirrorDoc
+          .change((draft) => {
+            draft.entries = next.map((e) => ({ ...e }));
+          }, liveCtx)
+          .catch(() => {
+            // Shutdown or context cancelled.
+          });
+      };
+      const attach = async () => {
+        const prev = storeHandle;
+        storeHandle = undefined;
+        await prev?.stop().catch(() => undefined);
+        if (!kindsReg.value.has(SecretStoreThing.name)) {
+          await syncStoreEntries([]);
+          return;
+        }
+        try {
+          const store = await liveCtx.get(SecretStore, {});
+          await syncStoreEntries(store.entries.value);
+          const nextHandle = await store.entries.watch(liveCtx);
+          storeHandle = nextHandle;
+          nextHandle.start(async (call) => {
+            if (call.kind === "value") {
+              await syncStoreEntries(call.value);
+            }
+          });
+        } catch {
+          await syncStoreEntries([]);
+        }
+      };
+      await attach();
+      const kindsHandle = await kindsReg.watch(liveCtx);
+      kindsHandle.start(async (call) => {
+        if (call.kind === "value") {
+          await attach();
+        }
+      });
+      try {
+        await untilAborted(liveCtx);
+      } finally {
+        await kindsHandle.stop().catch(() => undefined);
+        await storeHandle?.stop().catch(() => undefined);
+      }
+    });
 
     return {
       snapshot,
+      secretStoreEntries,
       isAdapterSlug: ({ slug }) => Promise.resolve(sourcesReg.value.has(slug)),
       registerCustomSlug: async ({ thing, slug }, ctx) => {
         await doc.change((draft) => {
@@ -333,7 +369,13 @@ export function serveWebhookStorage(host: FacetHost<PiRoamPrincipal>): void {
           return await readVaultSecret(ref, ctx);
         }
         const publicSource = cfg.publicSlug.length > 0 ? cfg.publicSlug : key;
-        return readEnvSourceSecret(publicSource, slot) ?? "";
+        const fromStore = await readSecretFromStore(
+          kindsReg.value.has(SecretStoreThing.name),
+          publicSource,
+          slot,
+          ctx,
+        );
+        return fromStore ?? readEnvSourceSecret(publicSource, slot) ?? "";
       },
       recordDelivery: async ({ key, summary, payloadJson, rawPayloadJson }, ctx) => {
         const existingList = deliveriesFor(doc.value, key);
@@ -406,8 +448,15 @@ export function serveWebhookStorage(host: FacetHost<PiRoamPrincipal>): void {
     const subsReg = self.registry(WebhookSubscribers);
     const received = self.events<WebhookDeliverySummary>();
 
-    const settings = self.derive([storage.snapshot, sourcesReg], ([snap, sources]) =>
-      resolveSourceSettings(key, adapterOf(sources, key)?.title, configFor(snap, key)),
+    const settings = self.derive(
+      [storage.snapshot, storage.secretStoreEntries, sourcesReg],
+      ([snap, storeEntries, sources]) =>
+        resolveSourceSettings(
+          key,
+          adapterOf(sources, key)?.title,
+          configFor(snap, key),
+          storeEntries,
+        ),
     );
     const deliveries = self.derive([storage.snapshot], ([snap]) => [...deliveriesFor(snap, key)]);
     const lastDeliveryAt = self.derive([deliveries], ([entries]) => {
