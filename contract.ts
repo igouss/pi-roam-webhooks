@@ -9,6 +9,7 @@ import {
   nul,
   obj,
   opt,
+  type Schema,
   type Static,
   str,
   union,
@@ -16,105 +17,134 @@ import {
 } from "@earendil-works/pi-roam/v1";
 import { SecretUpdate } from "@igouss/pi-roam-kit/contract";
 import { messages } from "./messages.ts";
-import { INGEST_PATH, webhooksPlugin } from "./plugin.ts";
+import { INGEST_BASE, INGEST_ROUTE, webhooksPlugin } from "./plugin.ts";
 
-export { INGEST_PATH, SecretUpdate };
+export { INGEST_BASE, INGEST_ROUTE, SecretUpdate };
 
-/** Non-secret persisted and effective configuration for `igouss.github-webhooks`. */
-export const WebhookSettings = obj({
+/** Builds the concrete ingress path for a given source slug (e.g. `/x/igouss.webhooks/ingest/github`). */
+export function ingestPathFor(source: string): string {
+  return `${INGEST_BASE}/${source}`;
+}
+
+/** Compact human summary produced by a typed event token for audit logs and Settings UI. */
+export interface EventSummaryFields {
+  readonly subject: string;
+  readonly action?: string | null;
+  readonly actor?: string | null;
+}
+
+/**
+ * Strongly-typed, Chord-schema-backed webhook event token.
+ * Consumers pass this token directly to `onWebhookEvent(...)` — never raw event strings.
+ * Matched across plugin bundle copies by its nominal `id`.
+ */
+export interface WebhookEventType<TSource extends string = string, TPayload = unknown> {
+  readonly id: string;
+  readonly source: TSource;
+  readonly label: string;
+  readonly schema: Schema<TPayload>;
+  readonly describe: (payload: TPayload) => EventSummaryFields;
+}
+
+/** Declares a strongly-typed, schema-validated webhook event token for a source plugin. */
+export function defineWebhookEvent<const TSource extends string, TPayload>(spec: {
+  readonly id: string;
+  readonly source: TSource;
+  readonly label: string;
+  readonly schema: Schema<TPayload>;
+  readonly describe: (payload: TPayload) => EventSummaryFields;
+}): WebhookEventType<TSource, TPayload> {
+  return spec;
+}
+
+/** Non-secret persisted and effective configuration for one webhook source. */
+export const WebhookSourceSettings = obj({
+  source: str({ min: 1, max: 64 }),
+  title: str({ min: 1, max: 128 }),
   enabled: bool(),
   ingestPath: str({ max: 256 }),
   maxDeliveries: int({ min: 10, max: 500 }),
   hasBearerToken: bool(),
-  hasWebhookSecret: bool(),
+  hasSigningSecret: bool(),
 });
-export type WebhookSettings = Static<typeof WebhookSettings>;
+export type WebhookSourceSettings = Static<typeof WebhookSourceSettings>;
 
-/** Configuration update payload accepted by `configure` (owner-only). */
-export const WebhookSettingsChange = obj({
+/** Configuration update payload accepted by `WebhookSource.configure` (owner-only). */
+export const WebhookSourceSettingsChange = obj({
   enabled: bool(),
   maxDeliveries: int({ min: 10, max: 500 }),
   bearerToken: opt(SecretUpdate),
-  webhookSecret: opt(SecretUpdate),
+  signingSecret: opt(SecretUpdate),
 });
-export type WebhookSettingsChange = Static<typeof WebhookSettingsChange>;
+export type WebhookSourceSettingsChange = Static<typeof WebhookSourceSettingsChange>;
 
-/** Metadata describing one server plugin currently subscribed via `GitHubWebhookHandlers`. */
-export const RegisteredHandlerInfo = obj({
+/** Metadata describing one server plugin subscribed to events from this source. */
+export const RegisteredSubscriberInfo = obj({
   name: str({ max: 200 }),
   plugin: str({ max: 200 }),
-  events: arr(str({ max: 128 })),
-  repositories: arr(str({ max: 256 })),
+  eventId: union([str({ max: 200 }), nul()]),
+  eventLabel: str({ max: 200 }),
 });
-export type RegisteredHandlerInfo = Static<typeof RegisteredHandlerInfo>;
+export type RegisteredSubscriberInfo = Static<typeof RegisteredSubscriberInfo>;
 
 /** Execution outcome of one subscribed plugin handler for a single delivery. */
-export const HandlerOutcome = obj({
-  handler: str({ max: 200 }),
+export const SubscriberOutcome = obj({
+  subscriber: str({ max: 200 }),
   ok: bool(),
   durationMs: int({ min: 0 }),
   error: union([str({ max: 512 }), nul()]),
 });
-export type HandlerOutcome = Static<typeof HandlerOutcome>;
+export type SubscriberOutcome = Static<typeof SubscriberOutcome>;
 
-/** Compact summary of a received GitHub webhook delivery (safe for reactive lists and events). */
+/** Compact summary of a verified webhook delivery (safe for reactive lists and Chord events). */
 export const WebhookDeliverySummary = obj({
   id: str({ min: 1, max: 128 }),
+  source: str({ min: 1, max: 64 }),
+  eventId: str({ min: 1, max: 200 }),
+  eventLabel: str({ min: 1, max: 200 }),
   deliveryId: str({ min: 1, max: 256 }),
-  event: str({ max: 128 }),
+  subject: str({ max: 256 }),
   action: union([str({ max: 128 }), nul()]),
-  repository: str({ max: 256 }),
-  ref: union([str({ max: 256 }), nul()]),
-  sender: union([str({ max: 128 }), nul()]),
+  actor: union([str({ max: 128 }), nul()]),
   receivedAt: int({ min: 0 }),
-  outcomes: arr(HandlerOutcome),
+  outcomes: arr(SubscriberOutcome),
 });
 export type WebhookDeliverySummary = Static<typeof WebhookDeliverySummary>;
 
-/** Full stored delivery including raw GitHub JSON payload. */
+/** Full stored delivery including normalized typed payload JSON and raw wire payload JSON. */
 export const WebhookDeliveryDetail = obj({
   summary: WebhookDeliverySummary,
   payloadJson: str(),
+  rawPayloadJson: str(),
 });
 export type WebhookDeliveryDetail = Static<typeof WebhookDeliveryDetail>;
 
-/** Result of replaying a stored delivery to currently registered handlers. */
+/** Result of replaying a stored delivery to currently subscribed plugins. */
 export const ReplayResult = obj({
   id: str({ min: 1, max: 128 }),
-  matchedHandlers: int({ min: 0 }),
-  outcomes: arr(HandlerOutcome),
+  matchedSubscribers: int({ min: 0 }),
+  outcomes: arr(SubscriberOutcome),
 });
 export type ReplayResult = Static<typeof ReplayResult>;
 
-/** Default configuration before any Settings save or environment variables. */
-export const DEFAULT_WEBHOOK_SETTINGS: WebhookSettings = {
-  enabled: true,
-  ingestPath: INGEST_PATH,
-  maxDeliveries: 100,
-  hasBearerToken: false,
-  hasWebhookSecret: false,
-};
-
 /**
- * Global singleton Thing exposing GitHub webhook configuration, subscribed plugin visibility,
- * bounded delivery history, live `received` events, and replay.
+ * Pi Roam Thing Interface implemented by every webhook source kind
+ * (`CustomWebhookSource`, `GitHubWebhookSource`, future Linear/Stripe/Sentry sources).
  */
-export const GitHubWebhooksInbox = webhooksPlugin.thing("inbox", {
+export const WebhookSource = webhooksPlugin.interface("source", {
   version: 1,
-  seed: { name: "GitHub Webhooks", input: {} },
-  input: obj({}),
   state: {
-    settings: WebhookSettings,
-    handlers: arr(RegisteredHandlerInfo),
+    settings: WebhookSourceSettings,
+    subscribers: arr(RegisteredSubscriberInfo),
     deliveries: arr(WebhookDeliverySummary),
     lastDeliveryAt: union([int({ min: 0 }), nul()]),
   },
   methods: {
-    configure: method(obj({ settings: WebhookSettingsChange }), nul()),
+    configure: method(obj({ settings: WebhookSourceSettingsChange }), nul()),
     listDeliveries: method(
       obj({
-        event: opt(str({ min: 1, max: 128 })),
-        repository: opt(str({ min: 1, max: 256 })),
+        eventId: opt(str({ min: 1, max: 200 })),
+        subject: opt(str({ min: 1, max: 256 })),
         since: opt(int({ min: 0 })),
         first: opt(int({ min: 1, max: 200 })),
       }),
@@ -132,7 +162,7 @@ export const GitHubWebhooksInbox = webhooksPlugin.thing("inbox", {
       for: "people",
       gives: [
         "settings",
-        "handlers",
+        "subscribers",
         "deliveries",
         "lastDeliveryAt",
         "listDeliveries",
@@ -152,7 +182,7 @@ export const GitHubWebhooksInbox = webhooksPlugin.thing("inbox", {
       for: "agents",
       gives: [
         "settings",
-        "handlers",
+        "subscribers",
         "deliveries",
         "lastDeliveryAt",
         "listDeliveries",
@@ -163,5 +193,46 @@ export const GitHubWebhooksInbox = webhooksPlugin.thing("inbox", {
   },
 });
 
-export type GitHubWebhooksInboxId = IdOf<typeof GitHubWebhooksInbox>;
-export const GitHubWebhooksInboxId = str<GitHubWebhooksInboxId>({ min: 1, max: 200 });
+export type WebhookSourceId = IdOf<typeof WebhookSource>;
+export const WebhookSourceId = str<WebhookSourceId>({ min: 1, max: 200 });
+
+/** Payload schema for generic ad-hoc `CustomWebhookSource` deliveries. */
+export const CustomWebhookPayload = obj({
+  source: str({ min: 1, max: 64 }),
+  eventType: str({ max: 128 }),
+  bodyJson: str(),
+});
+export type CustomWebhookPayload = Static<typeof CustomWebhookPayload>;
+
+/** Typed event token for ad-hoc `CustomWebhookSource` deliveries. */
+export const CustomWebhookEvent = defineWebhookEvent({
+  id: "igouss.webhooks.custom.event",
+  source: "custom",
+  label: "Custom Event",
+  schema: CustomWebhookPayload,
+  describe: (payload) => ({
+    subject: payload.source,
+    action: payload.eventType || null,
+  }),
+});
+
+/** Input for creating a new ad-hoc `CustomWebhookSource` Thing in Settings. */
+export const CustomWebhookSourceInput = obj({
+  slug: str({ min: 2, max: 48 }),
+});
+export type CustomWebhookSourceInput = Static<typeof CustomWebhookSourceInput>;
+
+/**
+ * Built-in ad-hoc webhook source kind implementing `WebhookSource`.
+ * Admins can create named custom sources (e.g. `alerts`, `stripe`) at `/x/igouss.webhooks/ingest/<slug>`.
+ */
+export const CustomWebhookSource = webhooksPlugin.thing("custom", {
+  implements: WebhookSource,
+  version: 1,
+  make: { atLeast: admin, for: "people" },
+  input: CustomWebhookSourceInput,
+  ticks: {},
+});
+
+export type CustomWebhookSourceId = IdOf<typeof CustomWebhookSource>;
+export const CustomWebhookSourceId = str<CustomWebhookSourceId>({ min: 1, max: 200 });

@@ -1,11 +1,16 @@
-import { createHash, createHmac, timingSafeEqual } from "node:crypto";
-import type { JsonObject } from "@earendil-works/pi-roam/v1/server";
-import type { GitHubWebhookHandler } from "./contract.server.ts";
+import { createHmac, timingSafeEqual } from "node:crypto";
 
-/** Hard ceiling for incoming GitHub webhook payloads (1 MiB). */
+/** Hard ceiling for incoming webhook payloads (1 MiB). */
 export const MAX_WEBHOOK_BODY_BYTES = 1024 * 1024;
 
-/** Constant-time string comparison (UTF-8). */
+const SLUG_PATTERN = /^[a-z][a-z0-9-]{1,47}$/;
+
+/** Validates a webhook source slug (`^[a-z][a-z0-9-]{1,47}$`). */
+export function isValidSourceSlug(slug: string): boolean {
+  return SLUG_PATTERN.test(slug);
+}
+
+/** Constant-time UTF-8 string comparison. */
 export function safeEqualText(left: string, right: string): boolean {
   const a = Buffer.from(left, "utf8");
   const b = Buffer.from(right, "utf8");
@@ -27,143 +32,92 @@ export function verifyBearerHeader(authHeader: string | null, expectedToken: str
   return provided.length > 0 && safeEqualText(provided, expectedToken);
 }
 
-/** Verifies GitHub's `X-Hub-Signature-256: sha256=<hex>` HMAC over raw request bytes. */
-export function verifyGitHubSignature(
+/** Verifies an HMAC-SHA256 hex signature header (`<prefix><64-hex>`) over raw bytes in constant time. */
+export function verifyHmacSha256(
   rawBody: Uint8Array,
   signatureHeader: string | null,
-  webhookSecret: string,
+  secret: string,
+  prefix = "sha256=",
 ): boolean {
-  if (signatureHeader === null || webhookSecret.length === 0) {
+  if (signatureHeader === null || secret.length === 0) {
     return false;
   }
-  if (!signatureHeader.startsWith("sha256=")) {
+  let providedHex = signatureHeader.trim();
+  if (prefix.length > 0) {
+    if (!providedHex.startsWith(prefix)) {
+      return false;
+    }
+    providedHex = providedHex.slice(prefix.length).trim();
+  }
+  const normalized = providedHex.toLowerCase();
+  if (!/^[0-9a-f]{64}$/.test(normalized)) {
     return false;
   }
-  const providedHex = signatureHeader.slice("sha256=".length).trim().toLowerCase();
-  if (!/^[0-9a-f]{64}$/.test(providedHex)) {
-    return false;
-  }
-  const expectedHex = createHmac("sha256", webhookSecret).update(rawBody).digest("hex");
-  return safeEqualText(expectedHex, providedHex);
+  const expectedHex = createHmac("sha256", secret).update(rawBody).digest("hex");
+  return safeEqualText(expectedHex, normalized);
 }
 
 /** Result of authenticating an incoming webhook HTTP request. */
 export type AuthOutcome =
-  | { readonly kind: "ok"; readonly via: "bearer" | "hmac" }
+  | { readonly kind: "ok"; readonly via: "bearer" | "signature" }
   | { readonly kind: "unconfigured" }
   | { readonly kind: "unauthorized" };
 
 /**
- * Authenticates an incoming webhook request against configured credentials.
- * Succeeds if either the Bearer token (e.g. from `hook-gate`) or GitHub's HMAC signature matches.
- * Fails closed (`unconfigured` -> 503) when neither credential is set.
+ * Authenticates an incoming webhook request against per-source credentials.
+ * Succeeds if either the Bearer token or the source adapter's signing verifier passes.
+ * Fails closed (`unconfigured` -> 503) when neither credential is configured.
  */
-export function authenticateWebhookRequest(params: {
+export function authenticateSourceRequest(params: {
   readonly rawBody: Uint8Array;
-  readonly authorization: string | null;
-  readonly signature256: string | null;
+  readonly headers: Headers;
   readonly bearerToken: string | undefined;
-  readonly webhookSecret: string | undefined;
+  readonly signingSecret: string | undefined;
+  readonly verifySignature?: (args: {
+    readonly rawBody: Uint8Array;
+    readonly headers: Headers;
+    readonly secret: string;
+  }) => boolean;
 }): AuthOutcome {
   const hasBearer = params.bearerToken !== undefined && params.bearerToken.length > 0;
-  const hasHmac = params.webhookSecret !== undefined && params.webhookSecret.length > 0;
-  if (!(hasBearer || hasHmac)) {
+  const hasSigning = params.signingSecret !== undefined && params.signingSecret.length > 0;
+  if (!(hasBearer || hasSigning)) {
     return { kind: "unconfigured" };
   }
-  if (hasBearer && verifyBearerHeader(params.authorization, params.bearerToken)) {
+  if (hasBearer && verifyBearerHeader(params.headers.get("authorization"), params.bearerToken)) {
     return { kind: "ok", via: "bearer" };
   }
-  if (hasHmac && verifyGitHubSignature(params.rawBody, params.signature256, params.webhookSecret)) {
-    return { kind: "ok", via: "hmac" };
+  if (hasSigning) {
+    const verifier =
+      params.verifySignature ??
+      (({ rawBody, headers, secret }) =>
+        verifyHmacSha256(
+          rawBody,
+          headers.get("x-signature-256") ?? headers.get("x-hub-signature-256"),
+          secret,
+          "sha256=",
+        ));
+    if (
+      verifier({
+        rawBody: params.rawBody,
+        headers: params.headers,
+        secret: params.signingSecret,
+      })
+    ) {
+      return { kind: "ok", via: "signature" };
+    }
   }
   return { kind: "unauthorized" };
 }
 
-/** Normalized metadata extracted from headers and a parsed GitHub webhook payload. */
-export interface ParsedWebhookMeta {
-  readonly deliveryId: string;
-  readonly event: string;
-  readonly action: string | null;
-  readonly repository: string;
-  readonly ref: string | null;
-  readonly sender: string | null;
-}
-
-/** Extracts normalized delivery metadata from HTTP headers and a parsed JSON object payload. */
-export function extractWebhookMeta(
-  headers: Headers,
-  rawBody: Uint8Array,
-  payload: JsonObject,
-): ParsedWebhookMeta {
-  const deliveryId =
-    headers.get("x-github-delivery")?.trim() ||
-    headers.get("idempotency-key")?.trim() ||
-    headers.get("x-delivery-id")?.trim() ||
-    createHash("sha256").update(rawBody).digest("hex");
-
-  const event =
-    headers.get("x-github-event")?.trim() || headers.get("x-hook-gate-event")?.trim() || "unknown";
-
-  const action =
-    typeof payload.action === "string" && payload.action.length > 0 ? payload.action : null;
-
-  let repository = "";
-  const repoObj = payload.repository;
-  if (repoObj !== null && typeof repoObj === "object" && !Array.isArray(repoObj)) {
-    const fullName = (repoObj as Record<string, unknown>).full_name;
-    if (typeof fullName === "string") {
-      repository = fullName;
-    }
+/** Raised when an incoming webhook body exceeds `MAX_WEBHOOK_BODY_BYTES`. */
+export class BodyTooLargeError extends Error {
+  readonly maxBytes: number;
+  constructor(maxBytes: number) {
+    super(`webhook payload exceeded ${maxBytes} bytes`);
+    this.name = "BodyTooLargeError";
+    this.maxBytes = maxBytes;
   }
-
-  const ref = typeof payload.ref === "string" && payload.ref.length > 0 ? payload.ref : null;
-
-  let sender: string | null = null;
-  const senderObj = payload.sender;
-  if (senderObj !== null && typeof senderObj === "object" && !Array.isArray(senderObj)) {
-    const login = (senderObj as Record<string, unknown>).login;
-    if (typeof login === "string" && login.length > 0) {
-      sender = login;
-    }
-  }
-
-  return { deliveryId, event, action, repository, ref, sender };
-}
-
-/** Checks whether a repository pattern (exact `"owner/repo"` or `"owner/*"`) matches `repository`. */
-export function repositoryMatchesPattern(repository: string, pattern: string): boolean {
-  const cleanPattern = pattern.trim().toLowerCase();
-  const cleanRepo = repository.trim().toLowerCase();
-  if (cleanPattern === "*" || cleanPattern.length === 0) {
-    return true;
-  }
-  if (cleanPattern.endsWith("/*")) {
-    const prefix = cleanPattern.slice(0, -1); // includes trailing "/"
-    return cleanRepo.startsWith(prefix);
-  }
-  return cleanRepo === cleanPattern;
-}
-
-/** Returns whether a subscribed handler should receive the given event and repository. */
-export function handlerMatchesEvent(
-  handler: Pick<GitHubWebhookHandler, "events" | "repositories">,
-  event: string,
-  repository: string,
-): boolean {
-  const events = handler.events;
-  if (
-    events !== undefined &&
-    events.length > 0 &&
-    !events.includes(event) &&
-    !events.includes("*")
-  ) {
-    return false;
-  }
-  const repos = handler.repositories;
-  if (repos !== undefined && repos.length > 0) {
-    return repos.some((pattern) => repositoryMatchesPattern(repository, pattern));
-  }
-  return true;
 }
 
 /** Reads an async byte iterable into a single `Uint8Array`, enforcing `maxBytes`. */
@@ -187,14 +141,4 @@ export async function readBoundedBody(
     offset += chunk.byteLength;
   }
   return merged;
-}
-
-/** Raised when an incoming webhook body exceeds `MAX_WEBHOOK_BODY_BYTES`. */
-export class BodyTooLargeError extends Error {
-  readonly maxBytes: number;
-  constructor(maxBytes: number) {
-    super(`webhook payload exceeded ${maxBytes} bytes`);
-    this.name = "BodyTooLargeError";
-    this.maxBytes = maxBytes;
-  }
 }

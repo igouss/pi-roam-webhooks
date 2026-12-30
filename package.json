@@ -1,7 +1,7 @@
 {
   "name": "igouss-webhooks",
-  "version": "0.1.0",
-  "description": "Receives verified GitHub webhook events and exposes them as a hot-reloadable Pi Roam capability for plugins, UI, and agents.",
+  "version": "0.2.0",
+  "description": "Multi-source typed webhook and event platform for Pi Roam: WebhookSource interface, pluggable source adapters, strongly-typed event subscriptions, Pi Secrets vault auth, and replay.",
   "license": "MIT",
   "type": "module",
   "keywords": [
@@ -13,7 +13,8 @@
   },
   "exports": {
     "./contract": "./contract.ts",
-    "./contract.server": "./contract.server.ts"
+    "./contract.server": "./contract.server.ts",
+    "./contract.web": "./contract.web.tsx"
   },
   "engines": {
     "node": ">=26.15.1"

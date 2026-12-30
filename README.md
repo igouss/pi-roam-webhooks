@@ -1,35 +1,36 @@
-# GitHub Webhooks
+# Webhooks
 
-Receives verified GitHub webhook events at `/x/igouss.webhooks/ingest` and exposes them as a hot-reloadable Pi Roam capability for other plugins, Settings UI, and agents.
+Multi-source typed webhook and event platform for Pi Roam.
 
-## How Other Plugins Subscribe
+## Architecture
 
-Add `igouss-webhooks` as a dependency (or peer/type dependency) and contribute one or more handlers to `GitHubWebhookHandlers` in your server facet:
+- **`WebhookSource` interface (`igouss.webhooks.source`):** Shared Pi Roam Thing interface for every webhook source (per-source Pi Secrets vault credentials, delivery log, live `received` Chord events, subscriber visibility, and replay).
+- **`WebhookSources` registry:** Source plugins (such as `igouss.github`) contribute a `WebhookSourceAdapter` to mount `/x/igouss.webhooks/ingest/<source>` with source-specific signature verification and schema-validated event parsing.
+- **`WebhookSubscribers` registry + `onWebhookEvent`:** Consumer plugins subscribe using strongly-typed `WebhookEventType` tokens — never raw event strings or untyped JSON casts.
+- **`CustomWebhookSource` (`igouss.webhooks.custom`):** Built-in ad-hoc source kind for spinning up additional sources from Global Settings.
+
+## Subscribing to Typed Events
 
 ```ts
 import { contribute, defineFacet } from "@earendil-works/pi-roam/v1";
-import { GitHubWebhookHandlers } from "igouss-webhooks/contract.server";
+import { onWebhookEvent, WebhookSubscribers } from "igouss-webhooks/contract.server";
+import { GitHubPullRequestEvent } from "igouss-github/contract";
 import { myPlugin } from "./plugin.ts";
 
 export default defineFacet((host) => {
-  contribute(host, myPlugin.id("github-hooks"), (self) => {
-    self.contribute(GitHubWebhookHandlers, [
-      {
-        name: myPlugin.id("on-pull-request"),
-        events: ["pull_request"],
-        repositories: ["igouss/*"],
-        handle: async (event, ctx) => {
-          console.log(event.repository, event.action, event.payload);
+  contribute(host, myPlugin.id("hooks"), (self) => {
+    self.contribute(WebhookSubscribers, [
+      onWebhookEvent(GitHubPullRequestEvent, {
+        name: myPlugin.id("pr-opened"),
+        match: (pr) => pr.action === "opened",
+        handle: async ({ payload, deliveryId }, ctx) => {
+          console.log(deliveryId, payload.repository.fullName, payload.pullRequest.title);
         },
-      },
+      }),
     ]);
   });
 });
 ```
-
-- **Hot-reload safe:** Chord recomposes `GitHubWebhookHandlers` automatically when subscribing plugins apply changes.
-- **Fault isolated:** Each handler runs independently after HTTP `202` is returned; outcomes and errors are recorded on the delivery and visible in **Settings → GitHub Webhooks** with one-click **Replay**.
-- **Infra-agnostic authentication:** Accepts either `Authorization: Bearer <token>` (e.g. forwarded by a verified edge proxy) or native GitHub `X-Hub-Signature-256` HMAC-SHA256. Credentials are stored in Pi Roam's encrypted Secrets vault (or optionally via `PI_ROAM_GITHUB_WEBHOOKS_TOKEN[_FILE]` / `PI_ROAM_GITHUB_WEBHOOKS_SECRET[_FILE]`).
 
 ## Development
 

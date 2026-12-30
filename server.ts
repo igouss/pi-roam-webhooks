@@ -1,9 +1,8 @@
+import { createHash } from "node:crypto";
 import {
-  bool,
   type Ctx,
   contribute,
   defineFacet,
-  int,
   invalid,
   keyedEntries,
   type PiRoamPrincipal,
@@ -14,123 +13,94 @@ import {
 import {
   Http,
   type HttpResponse,
-  type JsonObject,
+  thingInterface,
   thingServer,
   uuidv7,
 } from "@earendil-works/pi-roam/v1/server";
-import { createPolicyValue, requireOwner } from "@igouss/pi-roam-kit/server/config";
+import { requireOwner } from "@igouss/pi-roam-kit/server/config";
 import {
-  type GitHubWebhookEvent,
-  type GitHubWebhookHandler,
-  GitHubWebhookHandlers,
-  WebhooksStore,
+  type ParseWebhookResult,
+  parsedWebhookEvent,
+  type TypedWebhookEvent,
+  type WebhookSourceAdapter,
+  WebhookSourceRuntime,
+  WebhookSources,
+  WebhookSubscribers,
+  type WebhookSubscription,
 } from "./contract.server.ts";
 import {
-  GitHubWebhooksInbox,
-  type HandlerOutcome,
-  INGEST_PATH,
-  type RegisteredHandlerInfo,
+  CustomWebhookEvent,
+  CustomWebhookSource,
+  type RegisteredSubscriberInfo,
+  type SubscriberOutcome,
   type WebhookDeliverySummary,
+  WebhookSource,
 } from "./contract.ts";
 import { messages } from "./messages.ts";
-import { webhooksPlugin } from "./plugin.ts";
-import { serveWebhooksStore } from "./store.ts";
+import { WebhooksStorage } from "./own.server.ts";
+import { INGEST_ROUTE, webhooksPlugin } from "./plugin.ts";
+import { matchingSubscribers, runSubscribers, serveWebhookStorage } from "./store.ts";
 import {
-  authenticateWebhookRequest,
+  authenticateSourceRequest,
   BodyTooLargeError,
-  extractWebhookMeta,
-  handlerMatchesEvent,
+  isValidSourceSlug,
   MAX_WEBHOOK_BODY_BYTES,
   readBoundedBody,
 } from "./verify.ts";
 
 const NO_STORE = { "cache-control": "no-store" } as const;
 
-const POLICY_FIELDS = {
-  enabled: bool(),
-  maxDeliveries: int({ min: 10, max: 500 }),
-};
+type JsonResponseBody = Extract<HttpResponse, { readonly kind: "json" }>["value"];
 
-function registeredHandlerInfos(
-  table: ReadonlyMap<string, TableItem<GitHubWebhookHandler>>,
-): RegisteredHandlerInfo[] {
-  const infos: RegisteredHandlerInfo[] = [];
+function jsonResponse(status: number, value: JsonResponseBody): HttpResponse {
+  return { kind: "json", status, headers: NO_STORE, value };
+}
+
+function subscribersForSource(
+  table: ReadonlyMap<string, TableItem<WebhookSubscription>>,
+  source: string,
+): RegisteredSubscriberInfo[] {
+  const infos: RegisteredSubscriberInfo[] = [];
   for (const item of table.values()) {
+    if (item.value.source !== null && item.value.source !== source) {
+      continue;
+    }
     infos.push({
       name: item.value.name,
       plugin: item.plugin,
-      events: [...(item.value.events ?? [])],
-      repositories: [...(item.value.repositories ?? [])],
+      eventId: item.value.eventId,
+      eventLabel: item.value.eventLabel,
     });
   }
   infos.sort((a, b) => a.name.localeCompare(b.name));
   return infos;
 }
 
-function matchingHandlers(
-  table: ReadonlyMap<string, TableItem<GitHubWebhookHandler>>,
-  event: string,
-  repository: string,
-): readonly GitHubWebhookHandler[] {
-  const matched: GitHubWebhookHandler[] = [];
-  for (const item of table.values()) {
-    if (handlerMatchesEvent(item.value, event, repository)) {
-      matched.push(item.value);
-    }
-  }
-  return matched;
-}
-
-async function runHandlers(
-  handlers: readonly GitHubWebhookHandler[],
-  event: GitHubWebhookEvent,
-  ctx: Ctx<PiRoamPrincipal>,
-): Promise<HandlerOutcome[]> {
-  if (handlers.length === 0) {
-    return [];
-  }
-  const settled = await Promise.all(
-    handlers.map(async (handler): Promise<HandlerOutcome> => {
-      const started = Date.now();
+function createCustomAdapter(slug: string): WebhookSourceAdapter {
+  return {
+    source: slug,
+    title: slug,
+    parse: ({ rawBody, headers }): ParseWebhookResult => {
+      let rawText: string;
       try {
-        await handler.handle(event, ctx);
-        return {
-          handler: handler.name,
-          ok: true,
-          durationMs: Math.max(0, Date.now() - started),
-          error: null,
-        };
-      } catch (error) {
-        reportError(`igouss.webhooks: handler ${handler.name} failed`, error, ctx);
-        const raw = error instanceof Error ? error.message : String(error);
-        return {
-          handler: handler.name,
-          ok: false,
-          durationMs: Math.max(0, Date.now() - started),
-          error: raw.slice(0, 500),
-        };
+        rawText = new TextDecoder("utf-8", { fatal: true }).decode(rawBody);
+      } catch {
+        return { kind: "invalid", reason: "invalid utf-8 body" };
       }
-    }),
-  );
-  return settled;
-}
-
-function parseJsonObject(text: string): JsonObject | null {
-  try {
-    const parsed: unknown = JSON.parse(text);
-    if (parsed !== null && typeof parsed === "object" && !Array.isArray(parsed)) {
-      return parsed as JsonObject;
-    }
-    return null;
-  } catch {
-    return null;
-  }
-}
-
-type JsonResponseBody = Extract<HttpResponse, { readonly kind: "json" }>["value"];
-
-function jsonResponse(status: number, value: JsonResponseBody): HttpResponse {
-  return { kind: "json", status, headers: NO_STORE, value };
+      const deliveryId =
+        headers.get("idempotency-key")?.trim() ||
+        headers.get("x-delivery-id")?.trim() ||
+        headers.get("x-webhook-id")?.trim() ||
+        createHash("sha256").update(rawBody).digest("hex");
+      const eventType =
+        headers.get("x-event-type")?.trim() || headers.get("x-hook-gate-event")?.trim() || "event";
+      return parsedWebhookEvent(CustomWebhookEvent, {
+        deliveryId,
+        payload: { source: slug, eventType, bodyJson: rawText },
+        rawPayloadJson: rawText,
+      });
+    },
+  };
 }
 
 async function readIngestBody(request: {
@@ -153,63 +123,56 @@ async function readIngestBody(request: {
   }
 }
 
-function decodePayloadObject(
-  rawBody: Uint8Array,
-):
-  | { readonly ok: true; readonly payloadText: string; readonly payload: JsonObject }
-  | { readonly ok: false; readonly response: HttpResponse } {
-  let payloadText: string;
-  try {
-    payloadText = new TextDecoder("utf-8", { fatal: true }).decode(rawBody);
-  } catch {
-    return { ok: false, response: jsonResponse(400, { ok: false, error: "invalid utf-8" }) };
-  }
-  const payload = parseJsonObject(payloadText);
-  if (payload === null) {
-    return {
-      ok: false,
-      response: jsonResponse(400, { ok: false, error: "expected json object payload" }),
-    };
-  }
-  return { ok: true, payloadText, payload };
-}
-
 function dispatchInBackground(
   liveCtx: Promise<Ctx<PiRoamPrincipal>>,
-  handlers: readonly GitHubWebhookHandler[],
-  event: GitHubWebhookEvent,
-  recordOutcomes: (outcomes: HandlerOutcome[], bgCtx: Ctx<PiRoamPrincipal>) => Promise<null>,
+  subscribers: readonly WebhookSubscription[],
+  event: TypedWebhookEvent<string, unknown>,
+  onAccepted: WebhookSourceAdapter["onAccepted"],
+  recordOutcomes: (outcomes: SubscriberOutcome[], bgCtx: Ctx<PiRoamPrincipal>) => Promise<null>,
 ): void {
   const pending = liveCtx
     .then(async (bgCtx) => {
       if (bgCtx.abortSignal?.aborted) {
         return;
       }
-      const outcomes = await runHandlers(handlers, event, bgCtx);
-      await recordOutcomes(outcomes, bgCtx);
+      if (onAccepted !== undefined) {
+        try {
+          await onAccepted(event, bgCtx);
+        } catch (error) {
+          reportError(`igouss.webhooks: source ${event.source} onAccepted failed`, error, bgCtx);
+        }
+      }
+      if (subscribers.length > 0) {
+        const outcomes = await runSubscribers(subscribers, event, bgCtx);
+        await recordOutcomes(outcomes, bgCtx);
+      }
     })
-    .catch((error: unknown) => reportError("igouss.webhooks: failed to record outcomes", error));
+    .catch((error: unknown) => reportError("igouss.webhooks: background dispatch failed", error));
   pending.finally(() => undefined);
 }
 
-async function checkIngestAuth(
-  rawBody: Uint8Array,
-  headers: Headers,
-  readSecret: (slot: "bearerToken" | "webhookSecret") => Promise<string>,
-): Promise<HttpResponse | null> {
-  const [bearerToken, webhookSecret] = await Promise.all([
-    readSecret("bearerToken"),
-    readSecret("webhookSecret"),
+async function verifySourceAccess(params: {
+  readonly rawBody: Uint8Array;
+  readonly headers: Headers;
+  readonly adapter: WebhookSourceAdapter;
+  readonly readSecret: (slot: "bearerToken" | "signingSecret") => Promise<string>;
+}): Promise<HttpResponse | null> {
+  const [bearerToken, signingSecret] = await Promise.all([
+    params.readSecret("bearerToken"),
+    params.readSecret("signingSecret"),
   ]);
-  const auth = authenticateWebhookRequest({
-    rawBody,
-    authorization: headers.get("authorization"),
-    signature256: headers.get("x-hub-signature-256"),
+  const auth = authenticateSourceRequest({
+    rawBody: params.rawBody,
+    headers: params.headers,
     bearerToken: bearerToken.length > 0 ? bearerToken : undefined,
-    webhookSecret: webhookSecret.length > 0 ? webhookSecret : undefined,
+    signingSecret: signingSecret.length > 0 ? signingSecret : undefined,
+    verifySignature: params.adapter.verify,
   });
   if (auth.kind === "unconfigured") {
-    return jsonResponse(503, { ok: false, error: "webhooks authentication not configured" });
+    return jsonResponse(503, {
+      ok: false,
+      error: `webhooks authentication not configured for source ${params.adapter.source}`,
+    });
   }
   if (auth.kind === "unauthorized") {
     return jsonResponse(401, { ok: false, error: "unauthorized" });
@@ -217,70 +180,81 @@ async function checkIngestAuth(
   return null;
 }
 
-function isPingEvent(headers: Headers): boolean {
-  const eventHeader =
-    headers.get("x-github-event")?.trim() || headers.get("x-hook-gate-event")?.trim() || "";
-  return eventHeader === "ping";
-}
-
-async function handleIngest(params: {
+async function handleSourceIngest(params: {
+  readonly source: string;
+  readonly runtimeKey: string;
+  readonly adapter: WebhookSourceAdapter;
   readonly liveCtx: Promise<Ctx<PiRoamPrincipal>>;
   readonly request: {
     readonly headers: Headers;
     body(limit?: number): AsyncIterable<Uint8Array>;
   };
-  readonly enabled: boolean;
-  readonly readSecret: (slot: "bearerToken" | "webhookSecret") => Promise<string>;
-  readonly recordDelivery: (
-    summary: WebhookDeliverySummary,
-    payloadJson: string,
-  ) => Promise<{ readonly duplicate: boolean; readonly summary: WebhookDeliverySummary }>;
-  readonly setOutcomes: (
-    id: string,
-    outcomes: HandlerOutcome[],
-    bgCtx: Ctx<PiRoamPrincipal>,
-  ) => Promise<null>;
-  readonly handlersTable: ReadonlyMap<string, TableItem<GitHubWebhookHandler>>;
+  readonly ctx: Ctx;
+  readonly subscribersTable: ReadonlyMap<string, TableItem<WebhookSubscription>>;
 }): Promise<HttpResponse> {
-  if (!params.enabled) {
-    return jsonResponse(503, { ok: false, error: "disabled" });
+  const runtime = await params.ctx.get(WebhookSourceRuntime, { source: params.runtimeKey });
+  if (!runtime.settings.value.enabled) {
+    return jsonResponse(503, { ok: false, error: "source disabled" });
   }
+
   const bodyResult = await readIngestBody(params.request);
   if (!bodyResult.ok) {
     return bodyResult.response;
   }
-  const authError = await checkIngestAuth(
-    bodyResult.rawBody,
-    params.request.headers,
-    params.readSecret,
-  );
+
+  const authError = await verifySourceAccess({
+    rawBody: bodyResult.rawBody,
+    headers: params.request.headers,
+    adapter: params.adapter,
+    readSecret: (slot) => runtime.secret({ slot }, params.ctx),
+  });
   if (authError !== null) {
     return authError;
   }
-  if (isPingEvent(params.request.headers)) {
-    return jsonResponse(200, { ok: true, pong: true });
+
+  const parsed = params.adapter.parse({
+    rawBody: bodyResult.rawBody,
+    headers: params.request.headers,
+  });
+  if (parsed.kind === "ignored") {
+    return jsonResponse(200, { ok: true, ignored: parsed.reason });
   }
-  const decoded = decodePayloadObject(bodyResult.rawBody);
-  if (!decoded.ok) {
-    return decoded.response;
+  if (parsed.kind === "invalid") {
+    return jsonResponse(400, { ok: false, error: parsed.reason });
   }
 
-  const meta = extractWebhookMeta(params.request.headers, bodyResult.rawBody, decoded.payload);
+  const schemaError = parsed.validate();
+  if (schemaError !== undefined) {
+    return jsonResponse(400, {
+      ok: false,
+      error: `schema validation failed for ${parsed.eventId}: ${schemaError}`,
+    });
+  }
+
   const id = uuidv7();
   const receivedAt = Date.now();
+  const described = parsed.describe();
   const summary: WebhookDeliverySummary = {
     id,
-    deliveryId: meta.deliveryId,
-    event: meta.event,
-    action: meta.action,
-    repository: meta.repository,
-    ref: meta.ref,
-    sender: meta.sender,
+    source: params.source,
+    eventId: parsed.eventId,
+    eventLabel: parsed.eventLabel,
+    deliveryId: parsed.deliveryId,
+    subject: described.subject,
+    action: described.action ?? null,
+    actor: described.actor ?? null,
     receivedAt,
     outcomes: [],
   };
 
-  const recorded = await params.recordDelivery(summary, decoded.payloadText);
+  const recorded = await runtime.recordDelivery(
+    {
+      summary,
+      payloadJson: JSON.stringify(parsed.payload),
+      rawPayloadJson: parsed.rawPayloadJson,
+    },
+    params.ctx,
+  );
   if (recorded.duplicate) {
     return jsonResponse(200, {
       ok: true,
@@ -290,69 +264,109 @@ async function handleIngest(params: {
     });
   }
 
-  const matched = matchingHandlers(params.handlersTable, meta.event, meta.repository);
-  if (matched.length > 0) {
+  const typedEvent: TypedWebhookEvent<string, unknown> = {
+    id,
+    deliveryId: parsed.deliveryId,
+    source: params.source,
+    eventId: parsed.eventId,
+    eventLabel: parsed.eventLabel,
+    receivedAt,
+    replayed: false,
+    payload: parsed.payload,
+  };
+  const matched = matchingSubscribers(params.subscribersTable, typedEvent);
+  if (matched.length > 0 || params.adapter.onAccepted !== undefined) {
     dispatchInBackground(
       params.liveCtx,
       matched,
-      {
-        id,
-        deliveryId: meta.deliveryId,
-        event: meta.event,
-        action: meta.action,
-        repository: meta.repository,
-        ref: meta.ref,
-        sender: meta.sender,
-        receivedAt,
-        replayed: false,
-        payload: decoded.payload,
+      typedEvent,
+      params.adapter.onAccepted,
+      async (outcomes, bgCtx) => {
+        const bgRuntime = await bgCtx.get(WebhookSourceRuntime, { source: params.runtimeKey });
+        return bgRuntime.setOutcomes({ id, outcomes }, bgCtx);
       },
-      (outcomes, bgCtx) => params.setOutcomes(id, outcomes, bgCtx),
     );
   }
 
   return jsonResponse(202, {
     ok: true,
     id,
-    deliveryId: meta.deliveryId,
-    event: meta.event,
-    repository: meta.repository,
-    matchedHandlers: matched.length,
+    source: params.source,
+    eventId: parsed.eventId,
+    deliveryId: parsed.deliveryId,
+    matchedSubscribers: matched.length,
   });
 }
 
 export default defineFacet((host) => {
-  host.serve(GitHubWebhookHandlers, {
+  thingInterface(host, WebhookSource);
+
+  host.serve(WebhookSources, {
     compose: (table, { report }) =>
       keyedEntries(
         table,
-        (handlers) => Object.fromEntries(handlers.map((one) => [one.name, one])),
+        (adapters) => Object.fromEntries(adapters.map((one) => [one.source, one])),
         report,
       ),
   });
 
-  serveWebhooksStore(host);
+  host.serve(WebhookSubscribers, {
+    compose: (table, { report }) =>
+      keyedEntries(table, (subs) => Object.fromEntries(subs.map((one) => [one.name, one])), report),
+  });
 
-  thingServer(host, GitHubWebhooksInbox, {
+  serveWebhookStorage(host);
+
+  thingServer(host, CustomWebhookSource, {
+    making: async ({ input, thing }, ctx) => {
+      const slug = input.slug.trim().toLowerCase();
+      if (!isValidSourceSlug(slug)) {
+        throw invalid("args", `igouss.webhooks: invalid slug ${input.slug}`, {
+          message: messages.message("invalidSlug", input.slug),
+        });
+      }
+      const storage = await ctx.get(WebhooksStorage, {});
+      const [isAdapter, existingThing] = await Promise.all([
+        storage.isAdapterSlug({ slug }, ctx),
+        storage.customThingForSlug({ slug }, ctx),
+      ]);
+      if (isAdapter || (existingThing.length > 0 && existingThing !== thing)) {
+        throw invalid("args", `igouss.webhooks: source slug ${slug} already exists`, {
+          message: messages.message("slugTaken", slug),
+        });
+      }
+      await storage.registerCustomSlug({ thing, slug }, ctx);
+      const runtime = await ctx.get(WebhookSourceRuntime, { source: thing });
+      await runtime.setTitle({ title: slug }, ctx);
+    },
+    deleted: async (thing, ctx) => {
+      const storage = await ctx.get(WebhooksStorage, {});
+      await storage.removeCustomSlug({ thing }, ctx);
+    },
     implement: ({ thing, caller, self }) => {
-      const store = self.get(WebhooksStore, {});
-      const registry = self.registry(GitHubWebhookHandlers);
-      const handlers = self.derive([registry], ([table]) => registeredHandlerInfos(table));
+      const runtimeRef = self.get(WebhookSourceRuntime, { source: thing });
+      const subsReg = self.registry(WebhookSubscribers);
       const person = caller.kind === "person" ? caller.person : undefined;
+      const subscribers = self.derive([subsReg, runtimeRef.settings], ([table, settings]) =>
+        subscribersForSource(table, settings.source),
+      );
 
       return {
-        settings: () => store.settings,
-        handlers: () => handlers,
-        deliveries: () => store.deliveries,
-        lastDeliveryAt: () => store.lastDeliveryAt,
-        received: () => store.received,
+        settings: () => runtimeRef.settings,
+        subscribers: () => subscribers,
+        deliveries: () => runtimeRef.deliveries,
+        lastDeliveryAt: () => runtimeRef.lastDeliveryAt,
+        received: () => runtimeRef.received,
         configure: async ({ settings }, ctx) => {
           await requireOwner(person, "igouss.webhooks", messages.message("ownerOnly"), ctx);
-          return store.configure({ thing, settings }, ctx);
+          return runtimeRef.configure(
+            { thing, title: runtimeRef.settings.value.title, settings },
+            ctx,
+          );
         },
-        listDeliveries: async (args, ctx) => store.listDeliveries(args, ctx),
+        listDeliveries: async (args, ctx) => runtimeRef.listDeliveries(args, ctx),
         getDelivery: async ({ id }, ctx) => {
-          const detail = await store.getDelivery({ id }, ctx);
+          const detail = await runtimeRef.getDelivery({ id }, ctx);
           if (detail === null) {
             throw invalid("args", `igouss.webhooks: delivery ${id} not found`, {
               message: messages.message("deliveryNotFound", id),
@@ -360,70 +374,15 @@ export default defineFacet((host) => {
           }
           return detail;
         },
-        replay: async ({ id }, ctx) => {
-          const detail = await store.getDelivery({ id }, ctx);
-          if (detail === null) {
-            throw invalid("args", `igouss.webhooks: delivery ${id} not found`, {
-              message: messages.message("deliveryNotFound", id),
-            });
-          }
-          const payload = parseJsonObject(detail.payloadJson) ?? {};
-          const matched = matchingHandlers(
-            registry.value,
-            detail.summary.event,
-            detail.summary.repository,
-          );
-          const event: GitHubWebhookEvent = {
-            id: detail.summary.id,
-            deliveryId: detail.summary.deliveryId,
-            event: detail.summary.event,
-            action: detail.summary.action,
-            repository: detail.summary.repository,
-            ref: detail.summary.ref,
-            sender: detail.summary.sender,
-            receivedAt: detail.summary.receivedAt,
-            replayed: true,
-            payload,
-          };
-          const outcomes = await runHandlers(matched, event, ctx);
-          await store.setOutcomes({ id: detail.summary.id, outcomes }, ctx);
-          return {
-            id: detail.summary.id,
-            matchedHandlers: matched.length,
-            outcomes,
-          };
-        },
+        replay: async ({ id }, ctx) => runtimeRef.replay({ id }, ctx),
       };
-    },
-    policy: {
-      value: createPolicyValue({
-        fields: POLICY_FIELDS,
-        read: async (_thing, ctx) => {
-          const current = (await ctx.get(WebhooksStore, {})).settings.value;
-          return {
-            enabled: current.enabled,
-            maxDeliveries: current.maxDeliveries,
-          };
-        },
-        apply: async (_thing, values, ctx) => {
-          const store = await ctx.get(WebhooksStore, {});
-          const current = store.settings.value;
-          await store.applyPolicy(
-            {
-              enabled: values.enabled ?? current.enabled,
-              maxDeliveries: values.maxDeliveries ?? current.maxDeliveries,
-            },
-            ctx,
-          );
-        },
-      }),
-      lock: { withholds: [] },
     },
   });
 
   contribute(host, webhooksPlugin.id("http-ingest"), (self) => {
-    const store = self.get(WebhooksStore, {});
-    const registry = self.registry(GitHubWebhookHandlers);
+    const sourcesReg = self.registry(WebhookSources);
+    const subsReg = self.registry(WebhookSubscribers);
+    const storage = self.get(WebhooksStorage, {});
     const live = Promise.withResolvers<Ctx<PiRoamPrincipal>>();
     self.onLive(async (liveCtx) => {
       live.resolve(liveCtx);
@@ -432,19 +391,36 @@ export default defineFacet((host) => {
 
     self.contribute(Http, {
       routes: {
-        [`POST ${INGEST_PATH}`]: {
+        [`POST ${INGEST_ROUTE}`]: {
           crossSite: true,
-          handler: (request, ctx): Promise<HttpResponse> =>
-            handleIngest({
+          handler: async (request, ctx): Promise<HttpResponse> => {
+            const source = (request.params.source ?? "").trim().toLowerCase();
+            if (!isValidSourceSlug(source)) {
+              return jsonResponse(404, { ok: false, error: "unknown webhook source" });
+            }
+            const registeredAdapter = sourcesReg.value.get(source)?.value;
+            let adapter: WebhookSourceAdapter | undefined = registeredAdapter;
+            let runtimeKey = source;
+            if (adapter === undefined) {
+              const customThing = await storage.customThingForSlug({ slug: source }, ctx);
+              if (customThing.length > 0) {
+                adapter = createCustomAdapter(source);
+                runtimeKey = customThing;
+              }
+            }
+            if (adapter === undefined) {
+              return jsonResponse(404, { ok: false, error: `unknown webhook source: ${source}` });
+            }
+            return handleSourceIngest({
+              source,
+              runtimeKey,
+              adapter,
               liveCtx: live.promise,
               request,
-              enabled: store.settings.value.enabled,
-              readSecret: (slot) => store.secret({ slot }, ctx),
-              recordDelivery: (summary, payloadJson) =>
-                store.recordDelivery({ summary, payloadJson }, ctx),
-              setOutcomes: (id, outcomes, bgCtx) => store.setOutcomes({ id, outcomes }, bgCtx),
-              handlersTable: registry.value,
-            }),
+              ctx,
+              subscribersTable: subsReg.value,
+            });
+          },
         },
       },
     });

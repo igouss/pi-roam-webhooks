@@ -4,7 +4,6 @@ import {
   ErrorLine,
   RowHeading,
   RowList,
-  type ThingSettingsProps,
   useMessages,
   ValueRow,
 } from "@earendil-works/pi-roam/v1/web";
@@ -19,34 +18,57 @@ import {
   VaultSecretField,
 } from "@igouss/pi-roam-kit/web";
 import { useState } from "react";
-import type { GitHubWebhooksInbox, HandlerOutcome, WebhookSettings } from "./contract.ts";
+import type {
+  RegisteredSubscriberInfo,
+  SubscriberOutcome,
+  WebhookDeliverySummary,
+  WebhookSource,
+  WebhookSourceSettings,
+} from "./contract.ts";
 import { messages } from "./messages.ts";
 
-export const SETTINGS_READ = ["settings", "handlers", "deliveries", "lastDeliveryAt"] as const;
+/** Standard read list for any `WebhookSource` Settings component. */
+export const WEBHOOK_SOURCE_SETTINGS_READ = [
+  "settings",
+  "subscribers",
+  "deliveries",
+  "lastDeliveryAt",
+] as const;
 
-type Managed = Access<typeof GitHubWebhooksInbox.contract, "manage">;
+/** Manage capability handle shared by every `WebhookSource` implementor. */
+export type WebhookSourceManageHandle = Access<typeof WebhookSource.contract, "manage">;
+
+/** Props for the reusable `WebhookSourceSettingsView` used by any `WebhookSource` Thing kind. */
+export interface WebhookSourceSettingsViewProps {
+  readonly settings: WebhookSourceSettings;
+  readonly subscribers: readonly RegisteredSubscriberInfo[];
+  readonly deliveries: readonly WebhookDeliverySummary[];
+  readonly lastDeliveryAt: number | null;
+  readonly manage: WebhookSourceManageHandle | undefined;
+  readonly readOnly: boolean;
+}
 
 interface ConfigDraft {
   readonly enabled: boolean;
   readonly maxDeliveries: string;
   readonly bearerTokenInput: string;
   readonly clearBearerToken: boolean;
-  readonly webhookSecretInput: string;
-  readonly clearWebhookSecret: boolean;
+  readonly signingSecretInput: string;
+  readonly clearSigningSecret: boolean;
 }
 
-function draftFromSettings(settings: WebhookSettings): ConfigDraft {
+function draftFromSettings(settings: WebhookSourceSettings): ConfigDraft {
   return {
     enabled: settings.enabled,
     maxDeliveries: String(settings.maxDeliveries),
     bearerTokenInput: "",
     clearBearerToken: false,
-    webhookSecretInput: "",
-    clearWebhookSecret: false,
+    signingSecretInput: "",
+    clearSigningSecret: false,
   };
 }
 
-function summarizeOutcomes(outcomes: readonly HandlerOutcome[]): string {
+function summarizeOutcomes(outcomes: readonly SubscriberOutcome[]): string {
   if (outcomes.length === 0) {
     return "—";
   }
@@ -54,14 +76,16 @@ function summarizeOutcomes(outcomes: readonly HandlerOutcome[]): string {
   return `${okCount}/${outcomes.length} ok`;
 }
 
-/** Global Settings UI for `igouss.github-webhooks` (`GitHubWebhooksInbox`). */
-export function GitHubWebhooksSettings({
-  held,
+/** Reusable Global Settings UI for any `WebhookSource` implementor (`CustomWebhookSource`, `GitHubWebhookSource`, ...). */
+export function WebhookSourceSettingsView({
+  settings,
+  subscribers,
+  deliveries,
+  lastDeliveryAt,
+  manage,
   readOnly,
-}: ThingSettingsProps<typeof GitHubWebhooksInbox, typeof SETTINGS_READ>) {
+}: WebhookSourceSettingsViewProps) {
   const { t } = useMessages(messages);
-  const manage: Managed | undefined = held.can.manage;
-  const { settings, handlers, deliveries, lastDeliveryAt } = held.data;
   const isOwner = useIsOwner(readOnly);
   const { shown, isDirty, saved, updateDraft, markSaved } = useSettingsDraft(
     settings,
@@ -71,7 +95,7 @@ export function GitHubWebhooksSettings({
   const replayAction = useSafeAction(manage);
   const [replayNotice, setReplayNotice] = useState<string>();
 
-  const hasAuth = settings.hasBearerToken || settings.hasWebhookSecret;
+  const hasAuth = settings.hasBearerToken || settings.hasSigningSecret;
 
   const handleSave = () => {
     if (!(manage && isOwner)) {
@@ -87,7 +111,7 @@ export function GitHubWebhooksSettings({
               enabled: shown.enabled,
               maxDeliveries,
               bearerToken: secretUpdateOf(shown.bearerTokenInput, shown.clearBearerToken),
-              webhookSecret: secretUpdateOf(shown.webhookSecretInput, shown.clearWebhookSecret),
+              signingSecret: secretUpdateOf(shown.signingSecretInput, shown.clearSigningSecret),
             },
           },
           ctx,
@@ -106,7 +130,7 @@ export function GitHubWebhooksSettings({
     replayAction.invoke(
       (ctx) => manage.replay({ id }, ctx),
       (result) => {
-        setReplayNotice(t("replayedNotice", result.id, result.matchedHandlers));
+        setReplayNotice(t("replayedNotice", result.id, result.matchedSubscribers));
       },
     );
   };
@@ -116,6 +140,7 @@ export function GitHubWebhooksSettings({
       <Stack align="stretch" gap="xSmall">
         <RowHeading>{t("statusHeading")}</RowHeading>
         <RowList>
+          <ValueRow description={settings.source} label={t("sourceLabel")} />
           <CopyableValueRow
             copiedLabel={t("copiedLabel")}
             copyLabel={t("copyLabel")}
@@ -170,19 +195,19 @@ export function GitHubWebhooksSettings({
             value={shown.bearerTokenInput}
           />
           <VaultSecretField
-            cleared={shown.clearWebhookSecret}
+            cleared={shown.clearSigningSecret}
             clearLabel={t("clearSecret")}
-            description={t("webhookSecretHint")}
+            description={t("signingSecretHint")}
             disabled={saveAction.pending}
-            hasStored={settings.hasWebhookSecret}
-            label={t("webhookSecretLabel")}
+            hasStored={settings.hasSigningSecret}
+            label={t("signingSecretLabel")}
             notSetLabel={t("secretNotSet")}
-            onChange={(webhookSecretInput) =>
-              updateDraft({ webhookSecretInput, clearWebhookSecret: false })
+            onChange={(signingSecretInput) =>
+              updateDraft({ signingSecretInput, clearSigningSecret: false })
             }
-            onClear={() => updateDraft({ webhookSecretInput: "", clearWebhookSecret: true })}
+            onClear={() => updateDraft({ signingSecretInput: "", clearSigningSecret: true })}
             storedLabel={t("secretStored")}
-            value={shown.webhookSecretInput}
+            value={shown.signingSecretInput}
           />
 
           <Stack align="center" direction="row" gap="small">
@@ -205,30 +230,24 @@ export function GitHubWebhooksSettings({
       ) : null}
 
       <SectionTable
-        emptyText={t("handlersEmpty")}
-        heading={t("handlersHeading")}
-        isEmpty={handlers.length === 0}
+        emptyText={t("subscribersEmpty")}
+        heading={t("subscribersHeading")}
+        isEmpty={subscribers.length === 0}
       >
         <Table.Head>
           <Table.Row>
-            <Table.HeaderCell>{t("handlerNameCol")}</Table.HeaderCell>
-            <Table.HeaderCell>{t("handlerEventsCol")}</Table.HeaderCell>
-            <Table.HeaderCell>{t("handlerReposCol")}</Table.HeaderCell>
+            <Table.HeaderCell>{t("subscriberNameCol")}</Table.HeaderCell>
+            <Table.HeaderCell>{t("subscriberEventCol")}</Table.HeaderCell>
           </Table.Row>
         </Table.Head>
         <Table.Body>
-          {handlers.map((item) => (
+          {subscribers.map((item) => (
             <Table.Row key={item.name}>
               <Table.Cell>
                 <Text>{item.name}</Text>
               </Table.Cell>
               <Table.Cell>
-                <Text>{item.events.length === 0 ? t("allFilter") : item.events.join(", ")}</Text>
-              </Table.Cell>
-              <Table.Cell>
-                <Text>
-                  {item.repositories.length === 0 ? t("allFilter") : item.repositories.join(", ")}
-                </Text>
+                <Text>{item.eventId === null ? t("allEvents") : item.eventLabel}</Text>
               </Table.Cell>
             </Table.Row>
           ))}
@@ -243,7 +262,7 @@ export function GitHubWebhooksSettings({
         <Table.Head>
           <Table.Row>
             <Table.HeaderCell>{t("eventCol")}</Table.HeaderCell>
-            <Table.HeaderCell>{t("repoCol")}</Table.HeaderCell>
+            <Table.HeaderCell>{t("subjectCol")}</Table.HeaderCell>
             <Table.HeaderCell>{t("receivedCol")}</Table.HeaderCell>
             <Table.HeaderCell>{t("handlersCol")}</Table.HeaderCell>
             {manage ? <Table.HeaderCell>{t("actionCol")}</Table.HeaderCell> : null}
@@ -253,10 +272,12 @@ export function GitHubWebhooksSettings({
           {deliveries.slice(0, 25).map((item) => (
             <Table.Row key={item.id}>
               <Table.Cell>
-                <Text>{item.action === null ? item.event : `${item.event}.${item.action}`}</Text>
+                <Text>
+                  {item.action === null ? item.eventLabel : `${item.eventLabel} (${item.action})`}
+                </Text>
               </Table.Cell>
               <Table.Cell>
-                <Text>{item.repository || "—"}</Text>
+                <Text>{item.subject || "—"}</Text>
               </Table.Cell>
               <Table.Cell>
                 <Text>{formatEpoch(item.receivedAt, t("never"))}</Text>

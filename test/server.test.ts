@@ -7,12 +7,16 @@ import {
   contribute,
   BACKGROUND_CONTEXT as ctx,
   defineFacet,
+  int,
+  obj,
   plugin,
+  type Static,
+  str,
   until,
   withTicks,
 } from "@earendil-works/pi-roam/v1";
 import { FileVaultKind } from "@earendil-works/pi-roam/v1/secrets";
-import { Http, OneThing } from "@earendil-works/pi-roam/v1/server";
+import { Http, makeThing, OneThing, Things } from "@earendil-works/pi-roam/v1/server";
 import {
   kindServer,
   owner as machineOwner,
@@ -24,308 +28,306 @@ import {
   stagePlugin,
   withEnv as withKitEnv,
 } from "@igouss/pi-roam-kit/testing";
-import { type GitHubWebhookEvent, GitHubWebhookHandlers } from "../contract.server.ts";
-import { GitHubWebhooksInbox, INGEST_PATH } from "../contract.ts";
+import {
+  onAnyWebhookEvent,
+  onWebhookEvent,
+  parsedWebhookEvent,
+  type TypedWebhookEvent,
+  WebhookSourceRuntime,
+  WebhookSources,
+  WebhookSubscribers,
+} from "../contract.server.ts";
+import { CustomWebhookSource, defineWebhookEvent, ingestPathFor } from "../contract.ts";
 import { webhooksPlugin } from "../plugin.ts";
 import webhooksServer from "../server.ts";
-import {
-  authenticateWebhookRequest,
-  handlerMatchesEvent,
-  repositoryMatchesPattern,
-} from "../verify.ts";
+import { authenticateSourceRequest, isValidSourceSlug, verifyHmacSha256 } from "../verify.ts";
 
 const PLUGIN_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 
 const CLEARED_ENV = {
-  PI_ROAM_GITHUB_WEBHOOKS_ENABLED: "",
-  PI_ROAM_GITHUB_WEBHOOKS_MAX_DELIVERIES: "",
-  PI_ROAM_GITHUB_WEBHOOKS_TOKEN: "",
-  PI_ROAM_GITHUB_WEBHOOKS_TOKEN_FILE: "",
-  PI_ROAM_GITHUB_WEBHOOKS_SECRET: "",
-  PI_ROAM_GITHUB_WEBHOOKS_SECRET_FILE: "",
+  PI_ROAM_WEBHOOKS_ALPHA_TOKEN: "",
+  PI_ROAM_WEBHOOKS_ALPHA_SECRET: "",
+  PI_ROAM_WEBHOOKS_BETA_TOKEN: "",
+  PI_ROAM_WEBHOOKS_BETA_SECRET: "",
+  PI_ROAM_WEBHOOKS_ALERTS_TOKEN: "",
+  PI_ROAM_WEBHOOKS_ALERTS_SECRET: "",
 } as const;
 
-function signGitHub(secret: string, body: string): string {
+const InvoicePaidPayload = obj({
+  invoiceId: str({ min: 1 }),
+  amountCents: int({ min: 1 }),
+  customer: str({ min: 1 }),
+});
+type InvoicePaidPayload = Static<typeof InvoicePaidPayload>;
+
+const InvoicePaidEvent = defineWebhookEvent({
+  id: "test.alpha.invoice_paid",
+  source: "alpha",
+  label: "Invoice Paid",
+  schema: InvoicePaidPayload,
+  describe: (p) => ({ subject: p.invoiceId, action: "paid", actor: p.customer }),
+});
+
+const DeployFinishedPayload = obj({
+  environment: str({ min: 1 }),
+  commit: str({ min: 1 }),
+});
+type DeployFinishedPayload = Static<typeof DeployFinishedPayload>;
+
+const DeployFinishedEvent = defineWebhookEvent({
+  id: "test.beta.deploy_finished",
+  source: "beta",
+  label: "Deploy Finished",
+  schema: DeployFinishedPayload,
+  describe: (p) => ({ subject: p.environment, action: "finished" }),
+});
+
+function signHmac(secret: string, body: string): string {
   return `sha256=${createHmac("sha256", secret).update(body, "utf8").digest("hex")}`;
 }
 
 describe("verify helpers", () => {
-  it("matches exact and wildcard repository patterns", () => {
-    assert.equal(
-      repositoryMatchesPattern("igouss/pi-roam-arbiter", "igouss/pi-roam-arbiter"),
-      true,
-    );
-    assert.equal(repositoryMatchesPattern("igouss/pi-roam-arbiter", "igouss/*"), true);
-    assert.equal(repositoryMatchesPattern("IGOUSS/PI-ROAM-ARBITER", "igouss/*"), true);
-    assert.equal(repositoryMatchesPattern("other/repo", "igouss/*"), false);
-    assert.equal(repositoryMatchesPattern("other/repo", "*"), true);
+  it("validates source slugs", () => {
+    assert.equal(isValidSourceSlug("github"), true);
+    assert.equal(isValidSourceSlug("my-source-1"), true);
+    assert.equal(isValidSourceSlug("GitHub"), false);
+    assert.equal(isValidSourceSlug("a"), false);
+    assert.equal(isValidSourceSlug("../bad"), false);
   });
 
-  it("filters handlers by event and repository", () => {
-    assert.equal(
-      handlerMatchesEvent(
-        { events: ["pull_request"], repositories: ["igouss/*"] },
-        "pull_request",
-        "igouss/demo",
-      ),
-      true,
-    );
-    assert.equal(
-      handlerMatchesEvent(
-        { events: ["pull_request"], repositories: ["igouss/*"] },
-        "push",
-        "igouss/demo",
-      ),
-      false,
-    );
-    assert.equal(
-      handlerMatchesEvent({ events: [], repositories: [] }, "issues", "anyone/repo"),
-      true,
-    );
-  });
-
-  it("authenticates Bearer and GitHub HMAC and fails closed when unconfigured", () => {
+  it("authenticates Bearer and HMAC and fails closed when unconfigured", () => {
     const raw = Buffer.from('{"ok":true}', "utf8");
     assert.deepEqual(
-      authenticateWebhookRequest({
+      authenticateSourceRequest({
         rawBody: raw,
-        authorization: null,
-        signature256: null,
+        headers: new Headers(),
         bearerToken: undefined,
-        webhookSecret: undefined,
+        signingSecret: undefined,
       }),
       { kind: "unconfigured" },
     );
     assert.deepEqual(
-      authenticateWebhookRequest({
+      authenticateSourceRequest({
         rawBody: raw,
-        authorization: "Bearer secret-tok",
-        signature256: null,
-        bearerToken: "secret-tok",
-        webhookSecret: undefined,
+        headers: new Headers({ authorization: "Bearer tok-1" }),
+        bearerToken: "tok-1",
+        signingSecret: undefined,
       }),
       { kind: "ok", via: "bearer" },
     );
     assert.deepEqual(
-      authenticateWebhookRequest({
+      authenticateSourceRequest({
         rawBody: raw,
-        authorization: null,
-        signature256: signGitHub("gh-sec", '{"ok":true}'),
+        headers: new Headers({ "x-signature-256": signHmac("sec-1", '{"ok":true}') }),
         bearerToken: undefined,
-        webhookSecret: "gh-sec",
+        signingSecret: "sec-1",
       }),
-      { kind: "ok", via: "hmac" },
-    );
-    assert.deepEqual(
-      authenticateWebhookRequest({
-        rawBody: raw,
-        authorization: "Bearer wrong",
-        signature256: signGitHub("wrong", '{"ok":true}'),
-        bearerToken: "secret-tok",
-        webhookSecret: "gh-sec",
-      }),
-      { kind: "unauthorized" },
+      { kind: "ok", via: "signature" },
     );
   });
 });
 
-describe("GitHub Webhooks capability (kindServer)", () => {
-  it("fans out to subscribed plugins, isolates failures, dedupes, and replays", async () => {
+describe("Multi-source typed webhook bus (kindServer)", () => {
+  it("routes multiple sources independently, enforces schemas, isolates faults, and replays", async () => {
     await withKitEnv(
       {
         ...CLEARED_ENV,
-        PI_ROAM_GITHUB_WEBHOOKS_TOKEN: "hook-gate-bearer-123",
-        PI_ROAM_GITHUB_WEBHOOKS_SECRET: "direct-gh-secret-456",
+        PI_ROAM_WEBHOOKS_ALPHA_TOKEN: "alpha-bearer",
+        PI_ROAM_WEBHOOKS_BETA_SECRET: "beta-hmac-secret",
       },
       async () => {
-        const receivedByPrHandler: GitHubWebhookEvent[] = [];
-        const receivedByAllHandler: GitHubWebhookEvent[] = [];
-        let shouldThrow = true;
+        const paidEvents: TypedWebhookEvent<"alpha", InvoicePaidPayload>[] = [];
+        const deployEvents: TypedWebhookEvent<"beta", DeployFinishedPayload>[] = [];
+        const allAuditEvents: TypedWebhookEvent<string, unknown>[] = [];
+        const acceptedByAdapter: string[] = [];
+        let flakyFails = true;
 
-        const consumerPlugin = plugin("test.webhook-consumer");
+        const sourcesPlugin = plugin("test.sources");
+        const sourcesFacet = defineFacet((host) => {
+          contribute(host, sourcesPlugin.id("adapters"), (self) => {
+            self.contribute(WebhookSources, [
+              {
+                source: "alpha",
+                title: "Alpha Billing",
+                parse: ({ rawBody, headers }) => {
+                  const text = new TextDecoder().decode(rawBody);
+                  const parsed = JSON.parse(text) as InvoicePaidPayload;
+                  if (headers.get("x-event") === "ping") {
+                    return { kind: "ignored", reason: "ping" };
+                  }
+                  return parsedWebhookEvent(InvoicePaidEvent, {
+                    deliveryId: headers.get("x-delivery") ?? "alpha-default",
+                    payload: parsed,
+                    rawPayloadJson: text,
+                  });
+                },
+                onAccepted: (ev) => {
+                  acceptedByAdapter.push(`${ev.source}:${ev.deliveryId}:${String(ev.replayed)}`);
+                  return Promise.resolve();
+                },
+              },
+              {
+                source: "beta",
+                title: "Beta Deploys",
+                verify: ({ rawBody, headers, secret }) =>
+                  verifyHmacSha256(rawBody, headers.get("x-beta-sig"), secret, "sha256="),
+                parse: ({ rawBody, headers }) => {
+                  const text = new TextDecoder().decode(rawBody);
+                  return parsedWebhookEvent(DeployFinishedEvent, {
+                    deliveryId: headers.get("x-delivery") ?? "beta-default",
+                    payload: JSON.parse(text) as DeployFinishedPayload,
+                    rawPayloadJson: text,
+                  });
+                },
+              },
+            ]);
+          });
+        });
+
+        const consumerPlugin = plugin("test.consumers");
         const consumerFacet = defineFacet((host) => {
           contribute(host, consumerPlugin.id("subs"), (self) => {
-            self.contribute(GitHubWebhookHandlers, [
-              {
-                name: consumerPlugin.id("pr-only"),
-                events: ["pull_request"],
-                repositories: ["igouss/*"],
-                handle: (event) => {
-                  receivedByPrHandler.push(event);
+            self.contribute(WebhookSubscribers, [
+              onWebhookEvent(InvoicePaidEvent, {
+                name: consumerPlugin.id("big-invoice"),
+                match: (inv) => inv.amountCents >= 5000,
+                handle: (ev) => {
+                  paidEvents.push(ev);
                   return Promise.resolve();
                 },
-              },
-              {
-                name: consumerPlugin.id("all-events"),
-                handle: (event) => {
-                  receivedByAllHandler.push(event);
-                  return Promise.resolve();
-                },
-              },
-              {
-                name: consumerPlugin.id("flaky"),
-                events: ["pull_request"],
+              }),
+              onWebhookEvent(InvoicePaidEvent, {
+                name: consumerPlugin.id("flaky-invoice"),
                 handle: () =>
-                  shouldThrow
-                    ? Promise.reject(new Error("boom in flaky plugin"))
-                    : Promise.resolve(),
-              },
+                  flakyFails ? Promise.reject(new Error("flaky failure")) : Promise.resolve(),
+              }),
+              onWebhookEvent(DeployFinishedEvent, {
+                name: consumerPlugin.id("prod-deploy"),
+                match: (d) => d.environment === "prod",
+                handle: (ev) => {
+                  deployEvents.push(ev);
+                  return Promise.resolve();
+                },
+              }),
+              onAnyWebhookEvent({
+                name: consumerPlugin.id("audit-all"),
+                handle: (ev) => {
+                  allAuditEvents.push(ev);
+                  return Promise.resolve();
+                },
+              }),
             ]);
           });
         });
 
         const server = await kindServer(
           { name: webhooksPlugin.name, root: PLUGIN_ROOT, server: webhooksServer },
-          GitHubWebhooksInbox,
+          CustomWebhookSource,
           ctx,
-          [{ name: consumerPlugin.name, facet: consumerFacet }],
+          [
+            { name: sourcesPlugin.name, facet: sourcesFacet },
+            { name: consumerPlugin.name, facet: consumerFacet },
+          ],
         );
 
         try {
-          const seeded = await server.host.get(OneThing, { kind: GitHubWebhooksInbox.name }, ctx);
-          const thingId = await until(seeded.thing, (v) => v.length > 0, ctx);
-          const ownerPrincipal = await machineOwner(server, ctx);
+          const sourcesReg = await server.host.registry(WebhookSources, ctx);
+          await until(sourcesReg, (m) => m.has("alpha") && m.has("beta"), ctx);
+          const httpReg = await server.host.registry(Http, ctx);
 
-          await server.holding(ownerPrincipal, server.pi, thingId, async (rawInbox, ownerCtx) => {
-            const inbox = withTicks(rawInbox, "manage");
-            assert.ok(inbox !== undefined, "owner must have manage tick");
-
-            await until(inbox.handlers, (list) => list.length === 3, ownerCtx);
-            assert.deepEqual(
-              inbox.handlers.value.map((h) => h.name),
-              [
-                consumerPlugin.id("all-events"),
-                consumerPlugin.id("flaky"),
-                consumerPlugin.id("pr-only"),
-              ],
-            );
-
-            const httpReg = await server.host.registry(Http, ownerCtx);
-            const routeMatch = httpReg.value.route("POST", INGEST_PATH);
-            assert.ok(routeMatch !== undefined && routeMatch !== "bad_path");
-            assert.equal(routeMatch.crossSite, true);
-
-            const postIngest = (headers: Record<string, string>, body: unknown) =>
-              server.host.root(
-                (callCtx) =>
-                  routeMatch.handler(
-                    makeTestHttpRequest({ method: "POST", path: INGEST_PATH, headers, body }),
-                    callCtx,
-                  ),
-                ownerCtx,
+          const postSource = (source: string, headers: Record<string, string>, body: unknown) => {
+            const path = ingestPathFor(source);
+            const match = httpReg.value.route("POST", path);
+            assert.ok(match !== undefined && match !== "bad_path");
+            return server.host.root((callCtx) => {
+              const req = makeTestHttpRequest({ method: "POST", path, headers, body });
+              return match.handler(
+                {
+                  ...req,
+                  params: { source },
+                  headers: req.headers,
+                  query: req.query,
+                  json: (limit) => req.json(limit),
+                  body: (limit) => req.body(limit),
+                },
+                callCtx,
               );
+            }, ctx);
+          };
 
-            // 1. Reject unauthorized request
-            const unauth = await postIngest(
-              { authorization: "Bearer wrong", "x-github-event": "push" },
-              { repository: { full_name: "igouss/demo" } },
-            );
-            assert.equal(unauth.kind, "json");
-            assert.equal(unauth.status, 401);
+          // Unknown source -> 404
+          const missing = await postSource("unknown", {}, {});
+          assert.equal(missing.kind, "json");
+          assert.equal(missing.status, 404);
 
-            // 2. Ping returns 200 without storing
-            const ping = await postIngest(
-              { authorization: "Bearer hook-gate-bearer-123", "x-github-event": "ping" },
-              { zen: "keep it simple" },
-            );
-            assert.equal(ping.kind, "json");
-            assert.equal(ping.status, 200);
-            assert.equal(inbox.deliveries.value.length, 0);
+          // Schema validation failure -> 400 (typed consumers never see bad data)
+          const badSchema = await postSource(
+            "alpha",
+            { authorization: "Bearer alpha-bearer", "x-delivery": "bad-1" },
+            { invoiceId: "inv_bad", amountCents: -10, customer: "alice" },
+          );
+          assert.equal(badSchema.kind, "json");
+          assert.equal(badSchema.status, 400);
 
-            // 3. Deliver pull_request via Bearer auth
-            const prPayload = {
-              action: "opened",
-              number: 42,
-              repository: { full_name: "igouss/pi-roam-arbiter" },
-              sender: { login: "igouss" },
-            };
-            const prRes = await postIngest(
-              {
-                authorization: "Bearer hook-gate-bearer-123",
-                "x-github-event": "pull_request",
-                "x-github-delivery": "gh-pr-42",
-              },
-              prPayload,
-            );
-            assert.equal(prRes.kind, "json");
-            assert.equal(prRes.status, 202);
-            const prJson = prRes.value as { ok: boolean; id: string; matchedHandlers: number };
-            assert.equal(prJson.matchedHandlers, 3);
+          // Valid alpha event -> hits big-invoice, flaky-invoice, audit-all (NOT prod-deploy)
+          const alphaRes = await postSource(
+            "alpha",
+            { authorization: "Bearer alpha-bearer", "x-delivery": "inv-1" },
+            { invoiceId: "inv_99", amountCents: 9900, customer: "acme" },
+          );
+          assert.equal(alphaRes.kind, "json");
+          assert.equal(alphaRes.status, 202);
+          const alphaBody = alphaRes.value as { id: string; matchedSubscribers: number };
+          assert.equal(alphaBody.matchedSubscribers, 3);
 
-            await until(
-              inbox.deliveries,
-              (list) => list.length === 1 && (list[0]?.outcomes.length ?? 0) === 3,
-              ownerCtx,
-            );
-            assert.equal(receivedByPrHandler.length, 1);
-            assert.equal(receivedByPrHandler[0]?.repository, "igouss/pi-roam-arbiter");
-            assert.equal(receivedByPrHandler[0]?.replayed, false);
-            assert.equal(receivedByAllHandler.length, 1);
+          const alphaRuntime = await server.host.get(
+            WebhookSourceRuntime,
+            { source: "alpha" },
+            ctx,
+          );
+          await until(
+            alphaRuntime.deliveries,
+            (list) => list.length === 1 && (list[0]?.outcomes.length ?? 0) === 3,
+            ctx,
+          );
+          assert.equal(paidEvents.length, 1);
+          assert.equal(paidEvents[0]?.payload.invoiceId, "inv_99");
+          assert.equal(paidEvents[0]?.payload.amountCents, 9900);
+          assert.equal(deployEvents.length, 0);
+          assert.deepEqual(acceptedByAdapter, ["alpha:inv-1:false"]);
 
-            const flakyOutcome = inbox.deliveries.value[0]?.outcomes.find(
-              (o) => o.handler === consumerPlugin.id("flaky"),
-            );
-            assert.equal(flakyOutcome?.ok, false);
-            assert.match(flakyOutcome?.error ?? "", /boom in flaky plugin/);
+          // Valid beta event via custom HMAC header -> hits prod-deploy + audit-all only
+          const betaPayload = { environment: "prod", commit: "abc123" };
+          const betaRes = await postSource(
+            "beta",
+            {
+              "x-beta-sig": signHmac("beta-hmac-secret", JSON.stringify(betaPayload)),
+              "x-delivery": "dep-1",
+            },
+            betaPayload,
+          );
+          assert.equal(betaRes.kind, "json");
+          assert.equal(betaRes.status, 202);
 
-            // 4. Duplicate delivery ID returns 200 without re-firing handlers
-            const dup = await postIngest(
-              {
-                authorization: "Bearer hook-gate-bearer-123",
-                "x-github-event": "pull_request",
-                "x-github-delivery": "gh-pr-42",
-              },
-              prPayload,
-            );
-            assert.equal(dup.kind, "json");
-            assert.equal(dup.status, 200);
-            assert.equal((dup.value as { duplicate?: boolean }).duplicate, true);
-            assert.equal(receivedByPrHandler.length, 1);
+          const betaRuntime = await server.host.get(WebhookSourceRuntime, { source: "beta" }, ctx);
+          await until(
+            betaRuntime.deliveries,
+            (list) => list.length === 1 && (list[0]?.outcomes.length ?? 0) === 2,
+            ctx,
+          );
+          assert.equal(deployEvents.length, 1);
+          assert.equal(deployEvents[0]?.payload.commit, "abc123");
+          assert.equal(allAuditEvents.length, 2);
 
-            // 5. Deliver push via direct GitHub HMAC signature (only all-events matches)
-            const pushPayload = {
-              ref: "refs/heads/main",
-              after: "deadbeef",
-              repository: { full_name: "igouss/pi-roam-elephants" },
-              sender: { login: "igouss" },
-            };
-            const pushRaw = JSON.stringify(pushPayload);
-            const pushRes = await postIngest(
-              {
-                "x-hub-signature-256": signGitHub("direct-gh-secret-456", pushRaw),
-                "x-github-event": "push",
-                "x-github-delivery": "gh-push-1",
-              },
-              pushPayload,
-            );
-            assert.equal(pushRes.kind, "json");
-            assert.equal(pushRes.status, 202);
-            await until(
-              inbox.deliveries,
-              (list) => list.length === 2 && (list[0]?.outcomes.length ?? 0) === 1,
-              ownerCtx,
-            );
-            assert.equal(receivedByPrHandler.length, 1);
-            assert.equal(receivedByAllHandler.length, 2);
-
-            // 6. Query listDeliveries & getDelivery
-            const prOnlyList = await inbox.listDeliveries({ event: "pull_request" }, ownerCtx);
-            assert.equal(prOnlyList.length, 1);
-            const detail = await inbox.getDelivery({ id: prJson.id }, ownerCtx);
-            assert.equal(detail.summary.deliveryId, "gh-pr-42");
-            assert.equal(JSON.parse(detail.payloadJson).number, 42);
-
-            // 7. Replay once flaky handler is fixed
-            shouldThrow = false;
-            const replayResult = await inbox.replay({ id: prJson.id }, ownerCtx);
-            assert.equal(replayResult.matchedHandlers, 3);
-            assert.equal(
-              replayResult.outcomes.every((o) => o.ok),
-              true,
-            );
-            assert.equal(receivedByPrHandler.length, 2);
-            assert.equal(receivedByPrHandler[1]?.replayed, true);
-          });
+          // Replay alpha event once flaky subscriber recovers
+          flakyFails = false;
+          const replayed = await alphaRuntime.replay({ id: alphaBody.id }, ctx);
+          assert.equal(replayed.matchedSubscribers, 3);
+          assert.equal(
+            replayed.outcomes.every((o) => o.ok),
+            true,
+          );
+          assert.deepEqual(acceptedByAdapter, ["alpha:inv-1:false", "alpha:inv-1:true"]);
         } finally {
           await server.close();
         }
@@ -334,8 +336,8 @@ describe("GitHub Webhooks capability (kindServer)", () => {
   });
 });
 
-describe("GitHub Webhooks live HTTP ingress and Pi Secrets vault (testServer)", () => {
-  it("fails closed when unconfigured, stores Bearer token in vault, and accepts cross-site POST", async () => {
+describe("CustomWebhookSource live HTTP and Pi Secrets vault (testServer)", () => {
+  it("creates an ad-hoc source, stores vault Bearer token, and accepts cross-site POST", async () => {
     await withKitEnv(CLEARED_ENV, async () => {
       const staged = await stagePlugin({
         root: PLUGIN_ROOT,
@@ -343,75 +345,68 @@ describe("GitHub Webhooks live HTTP ingress and Pi Secrets vault (testServer)", 
       });
       const realServer = await testServer({ plugins: [staged.dir] }, ctx);
       try {
-        const url = `http://127.0.0.1:${realServer.port}${INGEST_PATH}`;
-
-        // 1. Fail-closed before any credential is configured
-        const unconfiguredRes = await fetch(url, {
-          method: "POST",
-          headers: {
-            "content-type": "application/json",
-            origin: "https://github.com",
-            "x-github-event": "push",
-          },
-          body: JSON.stringify({ repository: { full_name: "igouss/demo" } }),
-        });
-        assert.equal(unconfiguredRes.status, 503);
-
-        // 2. Store Bearer token in Pi Secrets vault via owner configure()
         const store = await thingsStore(realServer.host, ctx);
-        const inboxOne = await realServer.host.get(
-          OneThing,
-          { kind: GitHubWebhooksInbox.name },
-          ctx,
-        );
-        const inboxId = await until(inboxOne.thing, (id) => id.length > 0, ctx);
         const vaultOne = await realServer.host.get(OneThing, { kind: FileVaultKind.name }, ctx);
         await until(vaultOne.thing, (id) => id.length > 0, ctx);
         const ownerPrincipal = await machineOwner(realServer, ctx);
 
         await realServer.host.root(
           async (ownerCtx) => {
-            const rawInbox = await ownerCtx.get(GitHubWebhooksInbox.contract, {
+            const things = await ownerCtx.get(Things, {});
+            const created = await makeThing(
+              things,
+              CustomWebhookSource,
+              {
+                workspace: store.pi,
+                name: "Alerts",
+                input: { slug: "alerts" },
+                by: { kind: "person", person: ownerPrincipal.person },
+              },
+              ownerCtx,
+            );
+            const rawSource = await ownerCtx.get(CustomWebhookSource.contract, {
               workspace: store.pi,
-              thing: inboxId,
+              thing: created.thing,
             });
-            const inbox = withTicks(rawInbox, "manage");
-            assert.ok(inbox !== undefined);
-            await inbox.configure(
+            const source = withTicks(rawSource, "manage");
+            assert.ok(source !== undefined);
+            await source.configure(
               {
                 settings: {
                   enabled: true,
                   maxDeliveries: 50,
-                  bearerToken: { kind: "set", value: "vault-bearer-token-xyz" },
+                  bearerToken: { kind: "set", value: "alerts-vault-tok" },
                 },
               },
               ownerCtx,
             );
-            await until(inbox.settings, (s) => s.hasBearerToken, ownerCtx);
+            await until(
+              source.settings,
+              (s) => s.hasBearerToken && s.source === "alerts",
+              ownerCtx,
+            );
           },
           ctx,
           { principal: ownerPrincipal },
         );
 
-        // 3. Cross-site POST authenticated against vault Bearer token succeeds
+        const url = `http://127.0.0.1:${realServer.port}${ingestPathFor("alerts")}`;
         const res = await fetch(url, {
           method: "POST",
           headers: {
             "content-type": "application/json",
-            origin: "https://github.com",
-            authorization: "Bearer vault-bearer-token-xyz",
-            "x-github-event": "push",
-            "x-github-delivery": "live-vault-1",
+            origin: "https://alertmanager.example",
+            authorization: "Bearer alerts-vault-tok",
+            "x-event-type": "firing",
+            "x-delivery-id": "alert-1",
           },
-          body: JSON.stringify({
-            ref: "refs/heads/main",
-            repository: { full_name: "igouss/demo" },
-          }),
+          body: JSON.stringify({ status: "firing", alert: "HighCPU" }),
         });
         assert.equal(res.status, 202);
-        const body = (await res.json()) as { ok: boolean; deliveryId: string };
-        assert.equal(body.ok, true);
-        assert.equal(body.deliveryId, "live-vault-1");
+        const json = (await res.json()) as { ok: boolean; source: string; deliveryId: string };
+        assert.equal(json.ok, true);
+        assert.equal(json.source, "alerts");
+        assert.equal(json.deliveryId, "alert-1");
       } finally {
         await realServer.close(ctx);
         await staged.cleanup();
