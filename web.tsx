@@ -2,6 +2,8 @@ import { Field, Input } from "@earendil-works/elanor-react";
 import { agentTool, defineFacet, Translations } from "@earendil-works/pi-roam/v1";
 import {
   CloudSyncIcon,
+  Components,
+  componentOf,
   type MakeProps,
   RowList,
   type ThingSettingsProps,
@@ -13,8 +15,9 @@ import { thingMention } from "@earendil-works/pi-roam/v1/web/mentions";
 import { toolCard } from "@earendil-works/pi-roam/v1/web/transcript";
 import { useState } from "react";
 import { CustomWebhookSource, type CustomWebhookSourceInput } from "./contract.ts";
-import { WEBHOOK_SOURCE_SETTINGS_READ, WebhookSourceSettingsView } from "./contract.web.tsx";
+import { WEBHOOK_SOURCE_SETTINGS_READ, WebhookSourceSettingsView } from "./contract.web.ts";
 import { messages } from "./messages.ts";
+import { WebhookSourceSettingsViewImpl } from "./source-settings-view.tsx";
 
 const SLUG_RE = /^[a-z][a-z0-9-]{1,47}$/;
 
@@ -60,6 +63,9 @@ function CustomSourceSettings({
 }
 
 export default defineFacet((_host, self) => {
+  self.contribute(Components, [
+    componentOf(WebhookSourceSettingsView, WebhookSourceSettingsViewImpl),
+  ]);
   thingPage(self, CustomWebhookSource, {
     title: messages.message("customSourceTitle"),
     icon: CloudSyncIcon,

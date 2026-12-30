@@ -1,6 +1,5 @@
 import { Button, Field, Input, Notice, Stack, Table, Text } from "@earendil-works/elanor-react";
 import {
-  type Access,
   ErrorLine,
   RowHeading,
   RowList,
@@ -18,35 +17,9 @@ import {
   VaultSecretField,
 } from "@igouss/pi-roam-kit/web";
 import { useState } from "react";
-import type {
-  RegisteredSubscriberInfo,
-  SubscriberOutcome,
-  WebhookDeliverySummary,
-  WebhookSource,
-  WebhookSourceSettings,
-} from "./contract.ts";
+import type { SubscriberOutcome, WebhookSourceSettings } from "./contract.ts";
+import type { WebhookSourceSettingsViewProps } from "./contract.web.ts";
 import { messages } from "./messages.ts";
-
-/** Standard read list for any `WebhookSource` Settings component. */
-export const WEBHOOK_SOURCE_SETTINGS_READ = [
-  "settings",
-  "subscribers",
-  "deliveries",
-  "lastDeliveryAt",
-] as const;
-
-/** Manage capability handle shared by every `WebhookSource` implementor. */
-export type WebhookSourceManageHandle = Access<typeof WebhookSource.contract, "manage">;
-
-/** Props for the reusable `WebhookSourceSettingsView` used by any `WebhookSource` Thing kind. */
-export interface WebhookSourceSettingsViewProps {
-  readonly settings: WebhookSourceSettings;
-  readonly subscribers: readonly RegisteredSubscriberInfo[];
-  readonly deliveries: readonly WebhookDeliverySummary[];
-  readonly lastDeliveryAt: number | null;
-  readonly manage: WebhookSourceManageHandle | undefined;
-  readonly readOnly: boolean;
-}
 
 interface ConfigDraft {
   readonly enabled: boolean;
@@ -76,8 +49,8 @@ function summarizeOutcomes(outcomes: readonly SubscriberOutcome[]): string {
   return `${okCount}/${outcomes.length} ok`;
 }
 
-/** Reusable Global Settings UI for any `WebhookSource` implementor (`CustomWebhookSource`, `GitHubWebhookSource`, ...). */
-export function WebhookSourceSettingsView({
+/** Implementation of the `WebhookSourceSettingsView` component token contributed to Pi Roam's `Components` registry. */
+export function WebhookSourceSettingsViewImpl({
   settings,
   subscribers,
   deliveries,

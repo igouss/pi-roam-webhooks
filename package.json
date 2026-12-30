@@ -1,6 +1,6 @@
 {
   "name": "igouss-webhooks",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "description": "Multi-source typed webhook and event platform for Pi Roam: WebhookSource interface, pluggable source adapters, strongly-typed event subscriptions, Pi Secrets vault auth, and replay.",
   "license": "MIT",
   "type": "module",
@@ -14,7 +14,7 @@
   "exports": {
     "./contract": "./contract.ts",
     "./contract.server": "./contract.server.ts",
-    "./contract.web": "./contract.web.tsx"
+    "./contract.web": "./contract.web.ts"
   },
   "engines": {
     "node": ">=26.15.1"

@@ -22,10 +22,11 @@ language = "typescript"
 role = "entry"
 files = [
   "contract.server.ts",
-  "contract.web.tsx",
+  "contract.web.ts",
   "own.server.ts",
   "secret-bridge.ts",
   "server.ts",
+  "source-settings-view.tsx",
   "store.ts",
   "verify.ts",
   "web.tsx",
